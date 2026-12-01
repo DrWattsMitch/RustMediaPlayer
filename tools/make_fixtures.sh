@@ -195,6 +195,27 @@ ff -f lavfi -i "aevalsrc='0.5*sin(2*PI*1000*t)|0.4*sin(2*PI*3000*t)':s=44100:d=0
 ff -i process/tone_44k_stereo.wav -ar 48000 -f f32le process/tone_48k_stereo.ffmpeg.f32le
 ff -i process/tone_44k_stereo.wav -ar 8000 -ac 1 -f f32le process/tone_8k_mono.ffmpeg.f32le
 
+# Filters: libavfilter references (crop, pad, yadif, fps, overlay), from
+# interlaced sources: two 50 fps pictures woven into each 25 fps frame.
+mkdir -p process/filters
+cd process/filters
+ff -f lavfi -i testsrc2=s=48x64:r=50 -vf tinterlace=mode=interleave_top -frames:v 5 -pix_fmt yuv420p woven_48x64.y4m
+ff -f lavfi -i testsrc2=s=34x36:r=50 -vf tinterlace=mode=interleave_top,format=yuv422p10le -frames:v 4 -strict -1 \
+	woven_422p10_34x36.y4m
+ff -f lavfi -i "color=c=red@0.6:s=12x8:r=25,format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='if(lt(X,6),255,128)'" \
+	-frames:v 2 -strict -1 logo_12x8.y4m
+ref() { ff -i "$1" -vf "$2" -f rawvideo "$3"; }
+ref woven_48x64.y4m yadif woven_48x64.yadif.yuv
+ref woven_48x64.y4m yadif=1 woven_48x64.yadif_field.yuv
+ref woven_48x64.y4m yadif=send_frame_nospatial:bff woven_48x64.yadif_nospatial_bff.yuv
+ref woven_48x64.y4m "crop=iw-10:ih-6:3:3,pad=64:80:5:5:0x3366cc" woven_48x64.crop_pad.yuv
+ref woven_48x64.y4m fps=10 woven_48x64.fps10.yuv
+ref woven_48x64.y4m "yadif,crop=iw/2:ih/2,fps=fps=60" woven_48x64.chain.yuv
+ref woven_422p10_34x36.y4m yadif=1:bff woven_422p10_34x36.yadif_field_bff.yuv
+ref woven_422p10_34x36.y4m pad=48:40:-1:-1:white woven_422p10_34x36.pad.yuv
+ff -i woven_48x64.y4m -i logo_12x8.y4m -filter_complex "overlay=W-w-4:H-h-3" -f rawvideo woven_48x64.overlay.yuv
+cd ../..
+
 # ---------------------------------------------------------------------------
 # Codec fixtures that need encoders outside a stock FFmpeg build. They are
 # checked in; the commands are kept here for reference.

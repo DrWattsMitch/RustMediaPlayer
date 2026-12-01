@@ -30,7 +30,7 @@ pub fn main() -> Result<()> {
 		.by_kind(StreamKind::Subtitle)
 		.into_iter()
 		.filter_map(|s| {
-			let d = resolver.decoder_for(s)?;
+			let d = resolver.decoder_for(s).ok()?;
 			let st = d.create_state(&s.parameters);
 			println!("stream {}: {}", s.id.0, s.parameters.codec.id);
 			Some((s.id, d, st))

@@ -22,7 +22,7 @@ use rmp::io::Input;
 use rmp::transcode::{Options, container_of, transcode};
 
 const USAGE: &str = "\
-usage: rmp [-y|-n] -i <input> [options] <output>
+usage: rmp [-y|-n] -i <input> [-i <overlay>] [options] <output>
        rmp -i <input> [--show]
        rmp -i \"<dir>/*.<ext>\" [-f <format>] [-j <jobs>] [options] <out-dir>/
 
@@ -31,7 +31,8 @@ lists every packet). With one, it copies or transcodes into the container
 named by the output extension (or -f).
 
 Global options:
-  -i <input>            input file, URL or glob pattern (*, ? in the file name)
+  -i <input>            input file, URL or glob pattern (*, ? in the file name); a second
+                        -i is the overlay input of the overlay filter
   -o <output>           output file or directory (or give it last)
   -y | -n               overwrite / never overwrite an existing output
   -j <jobs>             files converted at once in batch mode (default: CPU count)
@@ -66,6 +67,17 @@ Stream options:
   -s <W>x<H>            output picture size
   -pix_fmt <name>       yuv420p, yuv422p, yuv444p, yuv420p10le, gray, rgb24, nv12, ...
   -sws_flags <filter>   point, bilinear, bicubic (default), lanczos
+  -r <rate>             output frame rate (fps filter): 30, 29.97, 30000/1001, ntsc, pal
+  -vf <chain>           video filters, FFmpeg syntax (also -filter:v, -filter_complex):
+                          crop=w:h:x:y      expressions: crop=iw/2:ih/2, crop=640:360:0:60
+                          pad=w:h:x:y:color pad=iw+40:ih+40:20:20:white, pad=ih*16/9:ih:-1:-1
+                          yadif[=mode:parity] deinterlace (send_frame, send_field; tff, bff)
+                          fps=<rate>        constant frame rate (drop / repeat frames)
+                          overlay=x:y       draw the second -i on top: overlay=W-w-10:H-h-10
+  -af <chain>           audio filters (also -filter:a):
+                          loudnorm[=I=-24:LRA=7:TP=-2]  EBU R128 loudness normalisation;
+                          print_format=summary|json prints measurements for a second,
+                          linear pass (measured_I, measured_LRA, measured_TP, measured_thresh)
   -f <format>           output container: wav flac mp3 mp4 m4a mov mkv mka webm ogg oga opus y4m
                         ts (MPEG-TS) hls (m3u8 playlist + segments) vtt srt ass
   -movflags <flags>     MP4 layout: +faststart (moov first, for progressive web
@@ -99,6 +111,8 @@ Decoders: PCM, ADPCM, MP3, AAC-LC, ALAC, H.264, VP8, VP9, FLAC, Opus, Vorbis, SR
 #[derive(Default)]
 struct Cli {
 	input: Option<String>,
+	/// `-i` after the first: the overlay input.
+	extra_inputs: Vec<String>,
 	output: Option<String>,
 	overwrite: Option<bool>,
 	show: bool,
@@ -110,6 +124,7 @@ fn describe(error: &Message) -> String {
 	match error {
 		Message::Io(e) => e.to_string(),
 		Message::Other(s) | Message::Container(s) | Message::Codec(s) => (*s).to_string(),
+		Message::Unsupported(s) => s.clone(),
 	}
 }
 
@@ -122,10 +137,13 @@ fn parse(args: &[String]) -> Result<Cli, String> {
 		let mut step = 2;
 		match arg {
 			"-i" => {
-				if cli.input.is_some() {
-					return Err("only one -i input is supported".into());
+				if cli.input.is_none() {
+					cli.input = Some(value()?);
+				} else if cli.extra_inputs.is_empty() {
+					cli.extra_inputs.push(value()?);
+				} else {
+					return Err("at most two -i inputs (the second is the overlay input)".into());
 				}
-				cli.input = Some(value()?);
 			}
 			"-o" => cli.output = Some(value()?),
 			"-y" => {
@@ -163,6 +181,12 @@ fn parse(args: &[String]) -> Result<Cli, String> {
 			}
 		}
 		i += step;
+	}
+	cli.options.extra_inputs = cli.extra_inputs.clone();
+	if !cli.extra_inputs.is_empty()
+		&& cli.options.video_filters.as_deref().is_none_or(|f| !f.contains("overlay"))
+	{
+		return Err("a second -i is only used by the overlay filter (-vf overlay=...)".into());
 	}
 	Ok(cli)
 }
@@ -356,7 +380,10 @@ fn batch(pattern: &str, out_dir: &str, cli: &Cli) -> Result<(), String> {
 					let _guard = console.lock();
 					match result {
 						Ok(summary) => {
-							println!("{input} -> {} ({} packets)", output.display(), summary.packets)
+							println!("{input} -> {} ({} packets)", output.display(), summary.packets);
+							for report in &summary.reports {
+								println!("{report}");
+							}
 						}
 						Err(e) => {
 							failures.fetch_add(1, Ordering::Relaxed);
@@ -394,6 +421,9 @@ fn run(args: &[String]) -> Result<(), String> {
 	let summary = convert_one(&input, &output, &cli)?;
 	for line in &summary.streams {
 		println!("{line}");
+	}
+	for report in &summary.reports {
+		println!("{report}");
 	}
 	println!("{input} -> {output}: {} packets, {} frames converted", summary.packets, summary.frames);
 	Ok(())

@@ -96,7 +96,7 @@ fn decode_every_stream(demuxer: &mut dyn Demuxer) {
 	let mut decoders: Vec<_> = demuxer
 		.streams()
 		.iter()
-		.filter_map(|s| resolver.decoder_for(s).map(|d| (s.id, d.create_state(&s.parameters), d)))
+		.filter_map(|s| resolver.decoder_for(s).ok().map(|d| (s.id, d.create_state(&s.parameters), d)))
 		.collect();
 	for _ in 0..10_000 {
 		match demuxer.read() {
@@ -356,7 +356,7 @@ fn decode_everything(demuxer: &mut dyn Demuxer) {
 	let Some(stream) = demuxer.streams().streams.first().cloned() else {
 		return;
 	};
-	let Some(decoder) = Resolver::new().decoder_for(&stream) else {
+	let Ok(decoder) = Resolver::new().decoder_for(&stream) else {
 		return;
 	};
 	let mut state = decoder.create_state(&stream.parameters);

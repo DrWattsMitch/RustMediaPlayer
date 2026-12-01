@@ -4,6 +4,28 @@ pub enum Message {
 	Other(&'static str),
 	Container(&'static str),
 	Codec(&'static str),
+	/// No decoder (or other component) exists for the named codec or
+	/// feature, e.g. `Unsupported("no decoder for codec 'dts'".into())`.
+	Unsupported(String),
+}
+
+impl std::fmt::Display for Message {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Message::Io(e) => write!(f, "{e}"),
+			Message::Other(s) | Message::Container(s) | Message::Codec(s) => f.write_str(s),
+			Message::Unsupported(s) => f.write_str(s),
+		}
+	}
+}
+
+impl std::error::Error for Message {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			Message::Io(e) => Some(e),
+			_ => None,
+		}
+	}
 }
 
 pub type Result<T> = std::result::Result<T, Message>;

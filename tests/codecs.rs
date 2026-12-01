@@ -50,3 +50,6 @@ mod alac_decoder_test;
 
 #[path = "codecs/vp8_decoder_test.rs"]
 mod vp8_decoder_test;
+
+#[path = "codecs/resolver_test.rs"]
+mod resolver_test;

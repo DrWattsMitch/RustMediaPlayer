@@ -449,3 +449,60 @@ fn encodes_vp9_and_av1_with_crf() {
 		rmp(&["-i", &input, "-c:v", "vp9", "-crf", "64", tmp(&dir, "x.webm").to_str().unwrap()]);
 	assert!(!ok, "crf 64 should be rejected: {err}");
 }
+
+#[test]
+fn video_and_audio_filters_from_the_command_line() {
+	let dir = tempfile::tempdir().unwrap();
+	// Crop + pad + deinterlace + frame rate into H.264: the encoder is set
+	// up for the filtered size and rate.
+	let out = tmp(&dir, "filtered.mp4");
+	let (ok, stdout, err) = rmp(&[
+		"-i",
+		&fixture("mp4/h264_bframes_aac.mp4"),
+		"-vf",
+		"yadif,crop=iw/2:ih/2,pad=iw+16:ih+16:8:8:white",
+		"-r",
+		"15",
+		"-af",
+		"loudnorm=I=-20:print_format=json",
+		out.to_str().unwrap(),
+	]);
+	assert!(ok, "{err}");
+	assert!(stdout.contains("h264 48x40 yuv420p [yadif, crop, pad, fps]"), "{stdout}");
+	assert!(stdout.contains("\"normalization_type\""), "{stdout}");
+	let input = Input::open(out.to_str().unwrap()).unwrap();
+	let video = input.streams().iter().find(|s| s.kind == StreamKind::Video).unwrap().clone();
+	assert_eq!((video.parameters.width, video.parameters.height), (Some(48), Some(40)));
+
+	// Overlay: the second -i, into raw video; same size as the main input.
+	let out = tmp(&dir, "overlay.y4m");
+	let (ok, stdout, err) = rmp(&[
+		"-i",
+		&fixture("process/filters/woven_48x64.y4m"),
+		"-i",
+		&fixture("process/filters/logo_12x8.y4m"),
+		"-filter_complex",
+		"[0:v][1:v]overlay=W-w-4:H-h-3[out]",
+		out.to_str().unwrap(),
+	]);
+	assert!(ok, "{err}");
+	assert!(stdout.contains("rawvideo 48x64 yuv420p [overlay]"), "{stdout}");
+
+	// Mistakes are caught before any work.
+	for args in [
+		vec!["-vf", "crop=iw/2:"],
+		vec!["-vf", "blur"],
+		vec!["-vf", "overlay"],
+		vec!["-af", "loudnorm=I=3"],
+		vec!["-r", "fast"],
+		vec!["-i", "second.y4m"],
+	] {
+		let (input, output) = (fixture("process/filters/woven_48x64.y4m"), tmp(&dir, "x.y4m"));
+		let mut all = vec!["-i", input.as_str()];
+		all.extend(args.iter());
+		all.push(output.to_str().unwrap());
+		let (ok, _, err) = rmp(&all);
+		assert!(!ok, "{args:?} should fail");
+		assert!(!err.is_empty());
+	}
+}

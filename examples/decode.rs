@@ -46,13 +46,13 @@ pub fn main() -> Result<()> {
 	let video = pick(StreamKind::Video);
 
 	let mut audio_dec = audio.as_ref().and_then(|s| {
-		resolver.decoder_for(s).map(|d| {
+		resolver.decoder_for(s).ok().map(|d| {
 			let st = d.create_state(&s.parameters);
 			(s.id, d, st)
 		})
 	});
 	let mut video_dec = video.as_ref().and_then(|s| {
-		resolver.decoder_for(s).map(|d| {
+		resolver.decoder_for(s).ok().map(|d| {
 			let st = d.create_state(&s.parameters);
 			(s.id, d, st)
 		})

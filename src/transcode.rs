@@ -30,8 +30,15 @@
 //!
 //! RMP's encoders are AAC-LC, FLAC, PCM, H.264 (Constrained Baseline) and
 //! raw video, so a transcode can produce those codecs; anything else is a
-//! stream copy. Video is "converted" by `-s`, `-pix_fmt`, `-b:v` or `-qp`,
-//! or by naming a codec with `-c:v`.
+//! stream copy. Video is "converted" by `-s`, `-pix_fmt`, `-b:v`, `-qp`,
+//! `-r` or `-vf`, or by naming a codec with `-c:v`; audio by `-ar`, `-ac`,
+//! `-sample_fmt` or `-af`.
+//!
+//! Filters (`-vf`, `-af`, `-filter_complex`, `-r`; see
+//! [`crate::process::filter`]) run between the decoder and the converter,
+//! as in FFmpeg, where `-s` and `-pix_fmt` act as a final `scale`. A
+//! second `-i` is the overlay input of an `overlay` filter; it is decoded on
+//! a thread of its own.
 
 use std::collections::HashMap;
 
@@ -51,9 +58,10 @@ use crate::core::{
 };
 use crate::io::{Input, Output};
 use crate::message::Result;
+use crate::process::filter::{Fps, Rounding, VideoSource};
 use crate::process::{
-	AudioConverter, AudioSpec, Dither, DitherMethod, ScaleFilter, VideoConverter, VideoOptions,
-	VideoSpec, audio::Gapless, dither::DITHER_METHODS,
+	AudioChain, AudioConverter, AudioSpec, Dither, DitherMethod, ScaleFilter, VideoChain,
+	VideoConverter, VideoLink, VideoOptions, VideoSpec, audio::Gapless, dither::DITHER_METHODS,
 };
 
 /// What to do with the input, in FFmpeg's option vocabulary.
@@ -106,6 +114,15 @@ pub struct Options {
 	/// `-movflags`, `-frag_duration`, `-min_frag_duration`: MP4 layout
 	/// (`+faststart`, fragmented MP4), as `(name, value)` without the dash.
 	pub container_options: Vec<(String, String)>,
+	/// `-vf` / `-filter:v` / `-filter_complex`: the video filter chain, as
+	/// written (checked when given, built per transcode).
+	pub video_filters: Option<String>,
+	/// `-af` / `-filter:a`: the audio filter chain.
+	pub audio_filters: Option<String>,
+	/// `-r`: output frame rate, an `fps` filter after the chain.
+	pub frame_rate: Option<(u32, u32)>,
+	/// Inputs after the first (`-i` again): the overlay input.
+	pub extra_inputs: Vec<String>,
 	/// `-threads`: threads per codec, and whether demux, decode and encode
 	/// run on threads of their own (any value above 1). `None` or `0`:
 	/// automatic ([`threading::default_threads`]); `1`: everything on the
@@ -122,6 +139,8 @@ pub struct Summary {
 	pub frames: u64,
 	/// Packets written to the output.
 	pub packets: u64,
+	/// Filter reports (loudnorm's measurements with `print_format`).
+	pub reports: Vec<String>,
 }
 
 /// Parses `-sample_fmt` names: `u8`, `s16`, `s32`, `s64`, `flt`, `dbl`,
@@ -189,6 +208,13 @@ impl Options {
 					| "-frag_duration"
 					| "-min_frag_duration"
 					| "-threads"
+					| "-vf"
+					| "-filter:v"
+					| "-af"
+					| "-filter:a"
+					| "-filter_complex"
+					| "-lavfi"
+					| "-r"
 			) || Self::is_container_option(option)
 	}
 
@@ -237,6 +263,21 @@ impl Options {
 				// FFmpeg's `auto` is the default.
 				self.threads = if v == "auto" { None } else { Some(number(v)? as usize) };
 			}
+			"-vf" | "-filter:v" | "-filter_complex" | "-lavfi" => {
+				let v = need()?;
+				// Built (and so checked) now, so a typo fails before any work.
+				VideoChain::parse(v)?;
+				if self.video_filters.as_deref().is_some_and(|old| old != v) {
+					return Err(format!("{option}: only one video filter chain can be given"));
+				}
+				self.video_filters = Some(v.to_string());
+			}
+			"-af" | "-filter:a" => {
+				let v = need()?;
+				AudioChain::parse(v)?;
+				self.audio_filters = Some(v.to_string());
+			}
+			"-r" => self.frame_rate = Some(crate::process::filter::fps::parse_rate(need()?)?),
 			"-ar" => self.sample_rate = Some(number(need()?)?),
 			"-ac" => {
 				let v = need()?;
@@ -374,6 +415,7 @@ impl Options {
 					let reason = match e {
 						Message::Container(s) | Message::Other(s) | Message::Codec(s) => s.to_string(),
 						Message::Io(e) => e.to_string(),
+						Message::Unsupported(s) => s,
 					};
 					format!("{reason}: {v} (-movflags: {})", crate::container::mp4::options::MOVFLAGS)
 				})?;
@@ -387,6 +429,7 @@ impl Options {
 				check.set(key, v).map_err(|e| match e {
 					Message::Container(s) | Message::Other(s) | Message::Codec(s) => format!("{s}: {v}"),
 					Message::Io(e) => e.to_string(),
+					Message::Unsupported(s) => format!("{s}: {v}"),
 				})?;
 				self.container_options.push((key.to_string(), v.to_string()));
 			}
@@ -395,14 +438,54 @@ impl Options {
 		Ok(())
 	}
 
-	/// `-ar`, `-ac` or `-sample_fmt` was given.
+	/// `-ar`, `-ac`, `-sample_fmt` or `-af` was given.
 	pub fn converts_audio(&self) -> bool {
-		self.sample_rate.is_some() || self.channels.is_some() || self.sample_format.is_some()
+		self.sample_rate.is_some()
+			|| self.channels.is_some()
+			|| self.sample_format.is_some()
+			|| self.audio_filters.is_some()
 	}
 
-	/// `-s` or `-pix_fmt` was given.
+	/// `-s`, `-pix_fmt`, `-r` or `-vf` was given.
 	pub fn converts_video(&self) -> bool {
-		self.size.is_some() || self.pixel.is_some()
+		self.size.is_some()
+			|| self.pixel.is_some()
+			|| self.video_filters.is_some()
+			|| self.frame_rate.is_some()
+	}
+
+	/// The `-vf` chain plus `-r`'s `fps`, with the overlay input attached;
+	/// `None` when there is no filtering.
+	pub fn video_chain(&self) -> Result<Option<VideoChain>> {
+		let mut filters = match &self.video_filters {
+			Some(text) => {
+				VideoChain::parse(text).map_err(|_| Message::Other("invalid video filter chain"))?
+			}
+			None => VideoChain::new(Vec::new()),
+		};
+		if let Some(rate) = self.frame_rate {
+			filters.append(Box::new(Fps::new(rate, Rounding::Near)));
+		}
+		if filters.is_empty() {
+			return Ok(None);
+		}
+		if filters.needs_source() {
+			let path = self.extra_inputs.first().ok_or(Message::Other(
+				"overlay needs a second input: add -i <overlay> after the main input",
+			))?;
+			filters.set_source(Box::new(InputSource::spawn(path.clone())));
+		}
+		Ok(Some(filters))
+	}
+
+	/// The `-af` chain, if any.
+	pub fn audio_chain(&self) -> Result<Option<AudioChain>> {
+		match &self.audio_filters {
+			Some(text) => {
+				Ok(Some(AudioChain::parse(text).map_err(|_| Message::Other("invalid audio filter chain"))?))
+			}
+			None => Ok(None),
+		}
 	}
 
 	/// Parses a list of options such as `["-c:a", "flac", "-ar", "48000"]`.
@@ -495,6 +578,8 @@ struct AudioRoute {
 	converter: Option<AudioConverter>,
 	/// Source priming / padding to drop from the decoded audio.
 	gapless: Gapless,
+	/// `-af`.
+	chain: Option<AudioChain>,
 }
 
 struct VideoRoute {
@@ -504,6 +589,65 @@ struct VideoRoute {
 	target: (Option<(u32, u32)>, Option<Pixel>),
 	filter: ScaleFilter,
 	converter: Option<VideoConverter>,
+	/// `-vf` (and `-r`).
+	chain: Option<VideoChain>,
+}
+
+/// Frames of a second input, decoded on a thread of their own (demuxers
+/// stay on the thread that opened them): the `overlay` filter's input.
+struct InputSource {
+	frames: std::sync::mpsc::Receiver<Result<crate::core::VideoFrame>>,
+}
+
+impl InputSource {
+	fn spawn(path: String) -> Self {
+		let (tx, rx) = std::sync::mpsc::sync_channel(4);
+		let worker = move || {
+			let run = || -> Result<()> {
+				let mut input = Input::open(&path)?;
+				let stream = input
+					.streams()
+					.iter()
+					.find(|s| s.kind == StreamKind::Video)
+					.cloned()
+					.ok_or(Message::Other("the overlay input has no video stream"))?;
+				let decoder = Resolver::new().decoder_for(&stream)?;
+				let mut state = decoder.create_state(&stream.parameters);
+				let send = |frames: Vec<Frame>| {
+					frames.into_iter().all(|f| match f {
+						Frame::Video(v) => tx.send(Ok(v)).is_ok(),
+						_ => true,
+					})
+				};
+				while let Some(packet) = input.read()? {
+					if packet.stream_id == stream.id && !send(decoder.decode(&mut state, packet)?.value) {
+						return Ok(());
+					}
+				}
+				send(decoder.flush(&mut state)?.value);
+				Ok(())
+			};
+			if let Err(e) = run() {
+				let _ = tx.send(Err(e));
+			}
+		};
+		if let Err(e) = std::thread::Builder::new().name("rmp-overlay".into()).spawn(worker) {
+			let (tx, rx) = std::sync::mpsc::sync_channel(1);
+			let _ = tx.send(Err(Message::Io(e)));
+			return Self { frames: rx };
+		}
+		Self { frames: rx }
+	}
+}
+
+impl VideoSource for InputSource {
+	fn next_frame(&mut self) -> Result<Option<crate::core::VideoFrame>> {
+		match self.frames.recv() {
+			Ok(frame) => frame.map(Some),
+			// The decoding thread has finished.
+			Err(_) => Ok(None),
+		}
+	}
 }
 
 /// Output container name: `-f`, else the output extension.
@@ -790,7 +934,7 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 					}
 					out.id = out_id;
 					muxer.add(&out)?;
-					let decoder = resolver.decoder_for(stream).ok_or("no decoder")?;
+					let decoder = resolver.decoder_for(stream)?;
 					let dec_state = decoder.create_state(&stream.parameters);
 					decoders.insert(stream.id, (decoder, dec_state));
 					let encoder: Box<dyn Encoder> = if codec == "flac" {
@@ -819,6 +963,7 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 							dither,
 							converter: None,
 							gapless: gapless_of(stream),
+							chain: options.audio_chain()?,
 						})),
 					);
 				}
@@ -893,7 +1038,26 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 						pending.push(p);
 					}
 					let p = &stream.parameters;
-					let (w, h) = options.size.unwrap_or((p.width.unwrap_or(0), p.height.unwrap_or(0)));
+					let mut frame_tb = frame_time_base(stream, first);
+					// Filters change the size (crop, pad) and frame rate (fps,
+					// yadif's send_field) the encoder is set up for.
+					let mut chain = options.video_chain()?;
+					let mut filtered = (p.width.unwrap_or(0), p.height.unwrap_or(0));
+					if let Some(chain) = chain.as_mut() {
+						// Compressed streams often don't state the pixel format
+						// before decoding: 8-bit 4:2:0 is the usual one (the
+						// chain reconfigures itself from the first frame).
+						let in_pixel = p.pixel_format.as_deref().and_then(Pixel::from_name).unwrap_or_default();
+						if filtered.0 > 0 && filtered.1 > 0 {
+							let link = VideoLink::new(filtered.0, filtered.1, in_pixel, Some(frame_tb));
+							let out = chain.configure(&link)?;
+							filtered = (out.width, out.height);
+							frame_tb = out.frame_time_base.unwrap_or(frame_tb);
+						} else if let Some(rate) = options.frame_rate {
+							frame_tb = TimeBase::new(rate.1, rate.0);
+						}
+					}
+					let (w, h) = options.size.unwrap_or(filtered);
 					let pixel = if codec != "rawvideo" {
 						// The encoders take 8-bit 4:2:0.
 						let yuv420p = Pixel::from_name("yuv420p").unwrap_or_default();
@@ -911,7 +1075,7 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 							.unwrap_or_default()
 					};
 					let mut out = Stream::video(out_id, w, h, &pixel.name(), CodecId::new(&codec));
-					out.time_base = frame_time_base(stream, first);
+					out.time_base = frame_tb;
 					// A re-encode keeps what describes the track, not the coding.
 					for key in ["language", "default"] {
 						if let Some(v) = stream.metadata.raw.get(key) {
@@ -919,7 +1083,7 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 						}
 					}
 					out.metadata.title = stream.metadata.title.clone();
-					let decoder = resolver.decoder_for(stream).ok_or("no decoder")?;
+					let decoder = resolver.decoder_for(stream)?;
 					let dec_state = decoder.create_state(&stream.parameters);
 					decoders.insert(stream.id, (decoder, dec_state));
 					let encoder: Box<dyn Encoder> = if codec == "h264" {
@@ -949,20 +1113,25 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 					};
 					muxer.add(&out)?;
 					let enc_state = encoder.create_state(&out.parameters);
+					let filters =
+						chain.as_ref().map(|c| format!(" [{}]", c.names().join(", "))).unwrap_or_default();
 					summary.streams.push(format!(
-						"stream {}: video {codec_in} -> {codec} {w}x{h} {}",
+						"stream {}: video {codec_in} -> {codec} {w}x{h} {}{filters}",
 						stream.id.0,
 						pixel.name()
 					));
+					// Without -s, the encoder gets the filtered size.
+					let size = options.size.or((chain.is_some() && w > 0 && h > 0).then_some((w, h)));
 					routes.insert(
 						stream.id,
 						Route::Video(Box::new(VideoRoute {
 							out: out_id,
 							encoder,
 							enc_state,
-							target: (options.size, Some(pixel)),
+							target: (size, Some(pixel)),
 							filter: options.filter,
 							converter: None,
+							chain,
 						})),
 					);
 				}
@@ -987,13 +1156,14 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 	}
 
 	let decode = DecodeStage::new(&routes, decoders);
-	let encode = EncodeStage { routes, muxer, frames_out: 0, packets_out: 0 };
-	let (frames, packets) = if threads > 1 {
+	let encode = EncodeStage { routes, muxer, frames_out: 0, packets_out: 0, reports: Vec::new() };
+	let (frames, packets, reports) = if threads > 1 {
 		run_pipelined(demuxer, pending, decode, encode)?
 	} else {
 		run_serial(demuxer, pending, decode, encode)?
 	};
 	summary.frames = frames;
+	summary.reports = reports;
 	summary.packets = packets;
 	Ok(summary)
 }
@@ -1083,6 +1253,8 @@ struct EncodeStage {
 	muxer: Output,
 	frames_out: u64,
 	packets_out: u64,
+	/// Filter reports, collected as each stream ends.
+	reports: Vec<String>,
 }
 
 impl EncodeStage {
@@ -1104,7 +1276,14 @@ impl EncodeStage {
 				if let Some(Route::Audio(r)) = self.routes.get_mut(&id) {
 					let (muxer, count) = (&mut self.muxer, &mut self.frames_out);
 					for frame in r.gapless.finish() {
-						self.packets_out += encode_audio(r, frame, muxer, count)?;
+						self.packets_out += filter_audio(r, frame, muxer, count)?;
+					}
+					if let Some(chain) = r.chain.as_mut() {
+						let held = chain.flush()?;
+						self.reports.extend(chain.reports());
+						for frame in held {
+							self.packets_out += encode_audio(r, frame, muxer, count)?;
+						}
 					}
 					if let Some(frame) =
 						r.converter.as_mut().map(AudioConverter::flush).transpose()?.flatten()
@@ -1124,6 +1303,11 @@ impl EncodeStage {
 				// Video encoders with a lookahead (H.264 B pictures) hold
 				// pictures back until the end.
 				if let Some(Route::Video(r)) = self.routes.get_mut(&id) {
+					if let Some(chain) = r.chain.as_mut() {
+						for frame in chain.flush()? {
+							self.packets_out += encode_video(r, frame, &mut self.muxer, &mut self.frames_out)?;
+						}
+					}
 					for mut p in r.encoder.flush(&mut r.enc_state)?.value {
 						p.stream_id = r.out;
 						self.packets_out += 1;
@@ -1157,7 +1341,7 @@ fn run_serial(
 	pending: Vec<Packet>,
 	mut decode: DecodeStage,
 	mut encode: EncodeStage,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, Vec<String>)> {
 	for packet in pending {
 		if let Some(item) = decode.packet(packet) {
 			encode.item(item)?;
@@ -1174,7 +1358,7 @@ fn run_serial(
 		result.is_ok()
 	});
 	match result? {
-		true => Ok((encode.frames_out, encode.packets_out)),
+		true => Ok((encode.frames_out, encode.packets_out, encode.reports)),
 		false => Err(Message::Other("transcode: the pipeline stopped before the end")),
 	}
 }
@@ -1196,7 +1380,7 @@ fn run_pipelined(
 	pending: Vec<Packet>,
 	mut decode: DecodeStage,
 	mut encode: EncodeStage,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, Vec<String>)> {
 	use std::sync::mpsc::sync_channel;
 	let (packet_tx, packet_rx) = sync_channel::<std::result::Result<Packet, Message>>(PACKET_QUEUE);
 	let (item_tx, item_rx) = sync_channel::<Item>(FRAME_QUEUE);
@@ -1222,7 +1406,11 @@ fn run_pipelined(
 			std::thread::Builder::new().name("rmp-encode".into()).spawn_scoped(scope, move || {
 				for item in item_rx {
 					if encode.item(item)? {
-						return Ok((encode.frames_out, encode.packets_out));
+						return Ok((
+							encode.frames_out,
+							encode.packets_out,
+							std::mem::take(&mut encode.reports),
+						));
 					}
 				}
 				Err(Message::Other("transcode: the pipeline stopped before the end"))
@@ -1264,8 +1452,27 @@ fn audio_frames(
 			continue;
 		}
 		for a in r.gapless.push(a) {
-			written += encode_audio(r, a, muxer, count)?;
+			written += filter_audio(r, a, muxer, count)?;
 		}
+	}
+	Ok(written)
+}
+
+/// Runs one decoded frame through `-af` (if any), then converts and
+/// encodes what comes out.
+fn filter_audio(
+	r: &mut AudioRoute,
+	a: crate::core::AudioFrame,
+	muxer: &mut Output,
+	count: &mut u64,
+) -> Result<u64> {
+	let frames = match r.chain.as_mut() {
+		Some(chain) => chain.push(a)?,
+		None => vec![a],
+	};
+	let mut written = 0;
+	for frame in frames {
+		written += encode_audio(r, frame, muxer, count)?;
 	}
 	Ok(written)
 }
@@ -1305,6 +1512,26 @@ fn video_frames(
 	let mut written = 0;
 	for frame in frames {
 		let Frame::Video(v) = frame else { continue };
+		let filtered = match r.chain.as_mut() {
+			Some(chain) => chain.push(v)?,
+			None => vec![v],
+		};
+		for v in filtered {
+			written += encode_video(r, v, muxer, count)?;
+		}
+	}
+	Ok(written)
+}
+
+/// Converts (scale, pixel format) and encodes one filtered picture.
+fn encode_video(
+	r: &mut VideoRoute,
+	v: crate::core::VideoFrame,
+	muxer: &mut Output,
+	count: &mut u64,
+) -> Result<u64> {
+	let mut written = 0;
+	{
 		let converter = match &mut r.converter {
 			Some(c) => c,
 			None => {

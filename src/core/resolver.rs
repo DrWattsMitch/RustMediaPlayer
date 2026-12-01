@@ -1,5 +1,6 @@
 use crate::codecs::{aac, ac3, adpcm, alac, flac, h264, mp3, opus, pcm, raw, vorbis, vp9};
 use crate::core::{CodecId, Decoder, Demuxer, Encoder, Muxer, Stream};
+use crate::message::{Message, Result};
 
 #[derive(Debug, Clone, Default)]
 pub struct Hint {
@@ -9,7 +10,7 @@ pub struct Hint {
 }
 
 pub trait CodecResolver {
-	fn decoder_for(&self, stream: &Stream) -> Option<Box<dyn Decoder>>;
+	fn decoder_for(&self, stream: &Stream) -> Result<Box<dyn Decoder>>;
 	fn encoder_for(&self, stream: &Stream) -> Option<Box<dyn Encoder>>;
 }
 
@@ -26,8 +27,7 @@ impl Resolver {
 		Self
 	}
 
-	/// `true` when a real decoder exists for `codec` (as opposed to the raw
-	/// pass-through that [`Resolver::decoder_for`] falls back to). Raw video
+	/// `true` when [`Resolver::decoder_for`] can decode `codec`. Raw video
 	/// codec IDs (`rawvideo` or a pixel format name) count as decodable.
 	pub fn has_decoder(&self, codec: &str) -> bool {
 		pcm::PcmCodec::from_id(codec).is_some()
@@ -52,35 +52,41 @@ impl Resolver {
 			) || crate::core::Pixel::from_name(codec).is_some()
 	}
 
-	/// Picks a decoder by codec id. Codecs without a dedicated decoder fall
-	/// back to the raw pass-through decoder.
-	pub fn decoder_for(&self, stream: &Stream) -> Option<Box<dyn Decoder>> {
+	/// Picks a decoder by codec id. Raw video (`rawvideo` or a pixel format
+	/// name) gets the pass-through decoder; any other codec without a
+	/// dedicated decoder is a [`Message::Unsupported`] error, rather than being
+	/// silently passed through as if its packets were raw samples or pixels.
+	pub fn decoder_for(&self, stream: &Stream) -> Result<Box<dyn Decoder>> {
 		let id = stream.parameters.codec.id.as_str();
 		if let Some(decoder) = pcm::PcmDecoder::for_id(id) {
-			return Some(Box::new(decoder));
+			return Ok(Box::new(decoder));
 		}
 		if let Some(decoder) = adpcm::AdpcmDecoder::for_id(id) {
-			return Some(Box::new(decoder));
+			return Ok(Box::new(decoder));
 		}
 		if let Some(decoder) = crate::codecs::subtitle::SubtitleDecoder::for_id(id) {
-			return Some(Box::new(decoder));
+			return Ok(Box::new(decoder));
 		}
-		match id {
-			"mp3" => Some(Box::new(mp3::Mp3Decoder::new())),
-			"aac" => Some(Box::new(aac::AacDecoder::new())),
-			"ac3" | "eac3" => Some(Box::new(ac3::Ac3Decoder::new())),
+		Ok(match id {
+			"mp3" => Box::new(mp3::Mp3Decoder::new()),
+			"aac" => Box::new(aac::AacDecoder::new()),
+			"ac3" | "eac3" => Box::new(ac3::Ac3Decoder::new()),
 			#[cfg(feature = "av1")]
-			"av1" => Some(Box::new(crate::codecs::av1::Av1Decoder::new())),
-			"h264" => Some(Box::new(h264::H264Decoder::new())),
-			"hevc" => Some(Box::new(crate::codecs::hevc::HevcDecoder::new())),
-			"flac" => Some(Box::new(flac::FlacDecoder::new())),
-			"alac" => Some(Box::new(alac::AlacDecoder::new())),
-			"opus" => Some(Box::new(opus::OpusDecoder::new())),
-			"vorbis" => Some(Box::new(vorbis::VorbisDecoder::new())),
-			"vp8" => Some(Box::new(crate::codecs::vp8::Vp8Decoder::new())),
-			"vp9" => Some(Box::new(vp9::Vp9Decoder::new())),
-			_ => Some(Box::new(raw::decoder::Decoder::new(stream.kind))),
-		}
+			"av1" => Box::new(crate::codecs::av1::Av1Decoder::new()),
+			"h264" => Box::new(h264::H264Decoder::new()),
+			"hevc" => Box::new(crate::codecs::hevc::HevcDecoder::new()),
+			"flac" => Box::new(flac::FlacDecoder::new()),
+			"alac" => Box::new(alac::AlacDecoder::new()),
+			"opus" => Box::new(opus::OpusDecoder::new()),
+			"vorbis" => Box::new(vorbis::VorbisDecoder::new()),
+			"vp8" => Box::new(crate::codecs::vp8::Vp8Decoder::new()),
+			"vp9" => Box::new(vp9::Vp9Decoder::new()),
+			"rawvideo" => Box::new(raw::decoder::Decoder::new(stream.kind)),
+			_ if crate::core::Pixel::from_name(id).is_some() => {
+				Box::new(raw::decoder::Decoder::new(stream.kind))
+			}
+			_ => return Err(Message::Unsupported(format!("no decoder for codec '{id}'"))),
+		})
 	}
 
 	/// Picks an encoder producing the stream's codec. PCM codecs, FLAC, AAC,

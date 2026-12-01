@@ -29,7 +29,7 @@ pub fn main() -> Result<()> {
 	target.parameters.extradata.clear();
 
 	let resolver = Resolver::new();
-	let decoder = resolver.decoder_for(&source).ok_or("no decoder")?;
+	let decoder = resolver.decoder_for(&source)?;
 	let encoder = resolver.encoder_for(&target).ok_or("no encoder")?;
 	let mut dec_state = decoder.create_state(&source.parameters);
 	let mut enc_state = encoder.create_state(&target.parameters);

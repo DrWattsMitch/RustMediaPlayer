@@ -17,7 +17,7 @@ pub fn main() -> Result<()> {
 	println!("{}", demuxer.metadata());
 	println!("duration: {}", demuxer.duration());
 
-	let decoder = Resolver::new().decoder_for(&stream).ok_or("no decoder")?;
+	let decoder = Resolver::new().decoder_for(&stream)?;
 	let mut state = decoder.create_state(&stream.parameters);
 
 	let mut muxer = Output::create(output)?;

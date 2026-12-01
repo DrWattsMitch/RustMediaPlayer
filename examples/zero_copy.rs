@@ -49,7 +49,7 @@ pub fn main() -> Result<()> {
 		.find(|s| s.kind == StreamKind::Video)
 		.cloned()
 		.ok_or("no video stream")?;
-	let decoder = Resolver::new().decoder_for(&stream).ok_or("no decoder for the video stream")?;
+	let decoder = Resolver::new().decoder_for(&stream)?;
 	let mut state = decoder.create_state(&stream.parameters);
 
 	// A bounded queue like a player's present queue: the decoder runs at

@@ -134,6 +134,16 @@ rmp -i input.mp4 -c:v rawvideo -an raw.mkv         # decoded video in Matroska
 rmp -i frames.y4m big.mkv -s 1280x720              # scale raw video
 ```
 
+Filters use FFmpeg's `-vf` / `-af` syntax: crop, pad, yadif (deinterlace),
+fps, overlay and loudnorm (see [docs/FILTERS.md](docs/FILTERS.md)):
+
+```bash
+rmp -i in.mp4 out.mp4 -vf "crop=iw-40:ih-40,pad=iw+40:ih+40:20:20:white"
+rmp -i interlaced.ts -vf yadif -r 25 progressive.mp4
+rmp -i in.mp4 -i logo.y4m -vf "overlay=W-w-10:10" branded.mp4
+rmp -i podcast.wav -af loudnorm=I=-16:TP=-1.5:LRA=11:print_format=summary out.flac
+```
+
 ### Choosing streams, tags and formats
 
 ```bash
@@ -409,12 +419,15 @@ Processing (`rmp::process`), so files can be transcoded and not only
 remuxed: sample-format conversion, resampling (polyphase windowed sinc),
 channel remixing with FFmpeg's default matrices, and picture scaling (point,
 bilinear, bicubic, Lanczos) with YUV ↔ RGB conversion (BT.601/709/2020,
-limited or full range).
+limited or full range). Filters (`rmp::process::filter`): crop (zero-copy),
+pad, yadif, fps and overlay, bit-exact with FFmpeg's `libavfilter`, and
+EBU R128 loudness measurement and `loudnorm`.
 
 See [docs/WAV_Y4M.md](docs/WAV_Y4M.md), [docs/MP3_MP4.md](docs/MP3_MP4.md),
 [docs/AAC_H264.md](docs/AAC_H264.md),
 [docs/AAC_H264_ENCODING.md](docs/AAC_H264_ENCODING.md),
-[docs/MKV_FLAC_OPUS_PROCESSING.md](docs/MKV_FLAC_OPUS_PROCESSING.md) and
+[docs/MKV_FLAC_OPUS_PROCESSING.md](docs/MKV_FLAC_OPUS_PROCESSING.md),
+[docs/FILTERS.md](docs/FILTERS.md) and
 [docs/MKV_OGG_MUXING_CLI.md](docs/MKV_OGG_MUXING_CLI.md),
 [docs/MPEGTS_HLS_DASH.md](docs/MPEGTS_HLS_DASH.md),
 [docs/TS_HLS_OUTPUT.md](docs/TS_HLS_OUTPUT.md),
@@ -473,7 +486,7 @@ rmp -i "<dir>/*.<ext>" [-f fmt] [-j N] [options] <out-dir>/   batch
 
 | Option | Meaning |
 | --- | --- |
-| `-i <input>` | Input file, URL, or glob pattern (`*`, `?` in the file name) |
+| `-i <input>` | Input file, URL, or glob pattern (`*`, `?` in the file name); a second `-i` is the `overlay` filter's input |
 | `-o <output>` | Output file or directory (or give it as the last argument) |
 | `-y` / `-n` | Overwrite / never overwrite an existing output (the default refuses) |
 | `-j <jobs>` | Files converted at once in batch mode (default: CPU count) |
@@ -495,6 +508,9 @@ rmp -i "<dir>/*.<ext>" [-f fmt] [-j N] [options] <out-dir>/   batch
 | `-s <W>x<H>` | Output picture size |
 | `-pix_fmt <name>` | `yuv420p`, `yuv422p`, `yuv444p`, `yuv420p10le`, `gray`, `rgb24`, `nv12`, ... |
 | `-sws_flags <filter>` | Scaler: `point`, `bilinear`, `bicubic` (default), `lanczos` |
+| `-vf <chain>` | Video filters (also `-filter:v`, `-filter_complex`): `crop`, `pad`, `yadif`, `fps`, `overlay` |
+| `-af <chain>` | Audio filters (also `-filter:a`): `loudnorm` |
+| `-r <rate>` | Output frame rate (an `fps` filter at the end of the chain): `30`, `29.97`, `30000/1001`, `ntsc`, `pal` |
 | `-f <format>` | Output container by name: `wav`, `flac`, `mp3`, `mp4`, `m4a`, `mov`, `mkv`, `mka`, `webm`, `ogg`, `oga`, `opus`, `y4m` |
 | `-movflags <flags>` | MP4 layout: `+faststart`; `frag_keyframe`, `frag_every_frame`, `empty_moov`, `default_base_moof`, `separate_moof`, `skip_trailer` (fragmented MP4) |
 | `-frag_duration <µs>` | Fragmented MP4: cut a fragment every N microseconds |
