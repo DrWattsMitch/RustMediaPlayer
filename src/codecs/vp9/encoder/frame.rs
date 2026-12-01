@@ -579,28 +579,40 @@ impl FrameEncoder {
 			for plane in 0..3 {
 				coded.add(self.code_plane(p, &mi, plane, false));
 			}
-			mi.skip = !self.has_coefficients(tokens_at);
-			let coded_cost = {
-				let mut c = Cost(0);
-				self.write_mode_info(&mut c, p, &mi);
-				Rd { dist: coded.dist, rate: coded.rate + c.0 }
-			};
+			// A skipped inter block has no transform: the decoder infers its
+			// size (the largest the block and the frame's tx_mode allow), so
+			// the mode info is only valid with that size.
+			let tx_mode_max = super::super::header::tx_mode_max(self.fd.ch.tx_mode) as u8;
 			let mut skipped = mi;
 			skipped.skip = true;
-			skipped.tx_size = MAX_TX_SIZE[usize::from(mi.sb_type)];
+			skipped.tx_size = MAX_TX_SIZE[usize::from(mi.sb_type)].min(tx_mode_max);
 			let skip_cost = {
 				let mut c = Cost(0);
 				self.write_mode_info(&mut c, p, &skipped);
 				Rd { dist: pred_dist, rate: c.0 }
 			};
-			if mi.skip || skip_cost.cost(self.lambda) <= coded_cost.cost(self.lambda) {
-				mi = skipped;
-				self.restore_prediction(p);
-				self.tokens.truncate(tokens_at);
-				self.clear_nz(p);
-				rd = skip_cost;
+			// Only a block that has residual can be coded unskipped; costing
+			// one without (skip set, transform smaller than the inferred one)
+			// would describe mode info no decoder can produce.
+			let coded_cost = if self.has_coefficients(tokens_at) {
+				mi.skip = false;
+				let mut c = Cost(0);
+				self.write_mode_info(&mut c, p, &mi);
+				Some(Rd { dist: coded.dist, rate: coded.rate + c.0 })
 			} else {
-				rd = coded_cost;
+				None
+			};
+			match coded_cost {
+				Some(coded_cost) if coded_cost.cost(self.lambda) < skip_cost.cost(self.lambda) => {
+					rd = coded_cost;
+				}
+				_ => {
+					mi = skipped;
+					self.restore_prediction(p);
+					self.tokens.truncate(tokens_at);
+					self.clear_nz(p);
+					rd = skip_cost;
+				}
 			}
 		} else {
 			for plane in 0..3 {

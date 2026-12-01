@@ -180,3 +180,72 @@ fn damaged_page_is_skipped() {
 	let total = reference("mono").len();
 	assert!(packets.len() < total && packets.len() > total / 2);
 }
+
+#[test]
+fn opus_end_trimming_from_last_granule() {
+	// FFmpeg's `Skip Samples ... 648` on the last packet of each fixture.
+	for file in ["mono.opus", "st_cover.opus", "51.opus"] {
+		let mut demuxer = open(file);
+		let s = &demuxer.streams().streams[0];
+		let padding = match s.metadata.raw.get("encoder_padding") {
+			Some(RawValue::String(v)) => v.parse::<u64>().unwrap(),
+			other => panic!("{file}: encoder_padding {other:?}"),
+		};
+		assert_eq!(padding, 648, "{file}");
+		// File-level tags stay free of per-stream gapless values.
+		assert!(!demuxer.metadata().raw.contains_key("encoder_padding"), "{file}");
+		// The decoded length less the padding ends at the last granule.
+		let packets = read_all(&mut demuxer);
+		let decoded: u64 = packets
+			.iter()
+			.map(|p| u64::from(rmp::codecs::opus::packet_samples(&p.data).unwrap()))
+			.sum();
+		assert_eq!(decoded - padding, demuxer.duration().ticks(), "{file}");
+	}
+}
+
+/// One Ogg page of `serial` holding `packets` (each under 255 * 255 bytes).
+fn ogg_page(flags: u8, granule: u64, serial: u32, sequence: u32, packets: &[&[u8]]) -> Vec<u8> {
+	let mut lacing = Vec::new();
+	let mut body = Vec::new();
+	for p in packets {
+		lacing.extend(std::iter::repeat_n(255u8, p.len() / 255));
+		lacing.push((p.len() % 255) as u8);
+		body.extend_from_slice(p);
+	}
+	let mut page = b"OggS\0".to_vec();
+	page.push(flags);
+	page.extend_from_slice(&granule.to_le_bytes());
+	page.extend_from_slice(&serial.to_le_bytes());
+	page.extend_from_slice(&sequence.to_le_bytes());
+	page.extend_from_slice(&[0; 4]);
+	page.push(lacing.len() as u8);
+	page.extend_from_slice(&lacing);
+	page.extend_from_slice(&body);
+	let crc = rmp::container::ogg::demuxer::crc32(&page);
+	page[22..26].copy_from_slice(&crc.to_le_bytes());
+	page
+}
+
+#[test]
+fn opus_one_page_stream_is_end_trimmed() {
+	// All audio on one EOS page: no earlier running timestamp, so the
+	// start comes from the header pages' granule 0.
+	let mut source = open("mono.opus");
+	let head = source.streams().streams[0].parameters.extradata.clone();
+	let audio: Vec<Vec<u8>> = read_all(&mut source).into_iter().take(3).map(|p| p.data).collect();
+	let refs: Vec<&[u8]> = audio.iter().map(Vec::as_slice).collect();
+	let granule = 3 * 960 - 500;
+	let mut file = ogg_page(0x02, 0, 7, 0, &[&head]);
+	file.extend(ogg_page(0, 0, 7, 1, &[b"OpusTags\0\0\0\0\0\0\0\0"]));
+	file.extend(ogg_page(0x04, granule, 7, 2, &refs));
+
+	let mut demuxer = OggDemuxer::new(memory(file)).unwrap();
+	let s = &demuxer.streams().streams[0];
+	assert!(matches!(s.metadata.raw.get("encoder_padding"), Some(RawValue::String(v)) if v == "500"));
+	assert_eq!(demuxer.duration().ticks(), granule);
+	let packets = read_all(&mut demuxer);
+	let timing: Vec<_> =
+		packets.iter().map(|p| (p.pts.unwrap().ticks(), p.duration.unwrap().ticks())).collect();
+	assert_eq!(timing, [(0, 960), (960, 960), (1920, 460)]);
+}

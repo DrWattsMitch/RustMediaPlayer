@@ -146,7 +146,14 @@ impl WorkerPool {
 								queue.recv()
 							};
 							match job {
-								Ok(job) => job(),
+								// A job that panics must not take its worker with
+								// it: the queued jobs behind it would never run
+								// and whoever waits on them would hang. The job
+								// is responsible for releasing its own waiters
+								// (the HEVC decoder poisons its picture).
+								Ok(job) => {
+									let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+								}
 								Err(_) => break, // pool dropped
 							}
 						}
@@ -226,5 +233,15 @@ mod tests {
 		}
 		done.wait_for(100);
 		assert_eq!(count.load(Ordering::SeqCst), 100);
+	}
+
+	#[test]
+	fn pool_survives_a_panicking_job() {
+		let pool = WorkerPool::new(1, "test-panic");
+		pool.submit(|| panic!("expected test panic"));
+		let done = Arc::new(Progress::new(0));
+		let d = Arc::clone(&done);
+		pool.submit(move || d.report(1));
+		done.wait_for(1);
 	}
 }

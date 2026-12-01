@@ -44,6 +44,22 @@ fn inspect_lists_streams_and_packets() {
 }
 
 #[test]
+fn ogg_opus_decode_drops_pre_skip_and_end_padding() {
+	// mono.opus: last granule 96 312, pre-skip 312, end padding 648, so
+	// 96 000 samples are audible (FFmpeg's `-c:a pcm_s16le` gives the same).
+	let dir = tempfile::tempdir().unwrap();
+	let out = tmp(&dir, "mono.wav");
+	let (ok, _, err) = rmp(&["-i", &fixture("ogg/mono.opus"), "-c:a", "pcm_s16le", out.to_str().unwrap()]);
+	assert!(ok, "{err}");
+	let wav = std::fs::read(&out).unwrap();
+	let data = (12..wav.len() - 8)
+		.find(|&at| &wav[at..at + 4] == b"data")
+		.map(|at| u32::from_le_bytes(wav[at + 4..at + 8].try_into().unwrap()))
+		.unwrap();
+	assert_eq!(data / 2, 96_000);
+}
+
+#[test]
 fn copies_into_every_new_container() {
 	let dir = tempfile::tempdir().unwrap();
 	for (input, output, expected) in [

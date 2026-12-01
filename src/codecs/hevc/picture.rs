@@ -54,9 +54,19 @@ impl Plane {
 		self.data[(y + self.pad) * self.stride + x + self.pad]
 	}
 
+	/// Whether the plane has no samples (the chroma planes of a monochrome
+	/// picture). Edge extension is a no-op on such a plane.
+	#[inline]
+	pub fn is_empty(&self) -> bool {
+		self.width == 0 || self.height == 0
+	}
+
 	/// Replicates the outermost samples of rows `y0..y1` into the left and
 	/// right padding.
 	pub fn extend_rows(&mut self, y0: usize, y1: usize) {
+		if self.is_empty() {
+			return;
+		}
 		let (w, p, s) = (self.width, self.pad, self.stride);
 		for y in y0..y1.min(self.height) {
 			let row = (y + p) * s;
@@ -69,6 +79,9 @@ impl Plane {
 
 	/// Replicates the (already extended) first row into the top padding.
 	pub fn extend_top(&mut self) {
+		if self.is_empty() {
+			return;
+		}
 		let (p, s) = (self.pad, self.stride);
 		let first = p * s;
 		for y in 0..p {
@@ -78,6 +91,10 @@ impl Plane {
 
 	/// Replicates the (already extended) last row into the bottom padding.
 	pub fn extend_bottom(&mut self) {
+		// `p + h - 1` would underflow on an empty, unpadded plane.
+		if self.is_empty() {
+			return;
+		}
 		let (h, p, s) = (self.height, self.pad, self.stride);
 		let last = (p + h - 1) * s;
 		for y in 0..p {
@@ -95,6 +112,9 @@ impl Plane {
 	/// Replicates the outermost samples into the padding.
 	#[allow(dead_code)]
 	pub fn extend_edges(&mut self) {
+		if self.is_empty() {
+			return;
+		}
 		let (w, h, p, s) = (self.width, self.height, self.pad, self.stride);
 		for y in 0..h {
 			let row = (y + p) * s;
@@ -335,5 +355,22 @@ impl Frame {
 		let ctb = (y >> self.log2_ctb_size) * self.ctb_width + (x >> self.log2_ctb_size);
 		let s = self.ctb_slice.get(ctb).copied().unwrap_or(0) as usize;
 		&self.slice_refs[s.min(self.slice_refs.len().saturating_sub(1))]
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The chroma planes of a monochrome picture are 0x0 with no padding;
+	/// extending their edges must do nothing (it used to underflow).
+	#[test]
+	fn empty_plane_edges_are_a_no_op() {
+		let mut p = Plane::new(0, 0, 0, 0);
+		p.extend_rows(0, 16);
+		p.extend_top();
+		p.extend_bottom();
+		p.extend_edges();
+		assert!(p.data.is_empty());
 	}
 }

@@ -519,7 +519,12 @@ pub(super) fn decode_rows(
 				let mut hooks =
 					Hooks { k, cy, cw, rows: &shared, workspace: true, imported: 0, fresh: &fresh };
 				sd.restart(starts[k], ctx_for(k));
+				// If the row unwinds (a poisoned reference, a bug), the row
+				// below must still see it end, or it waits forever and the
+				// scope below never returns.
+				let unwind = EndRowOnUnwind(&shared[k]);
 				let res = sd.decode_row(cy, &mut hooks);
+				std::mem::forget(unwind);
 				if k + 1 == rows && matches!(res.2, Ok(true)) {
 					**last_m.lock().unwrap_or_else(|e| e.into_inner()) = Some(sd.final_state());
 				}
@@ -572,6 +577,17 @@ pub(super) fn decode_rows(
 fn end_row(row: &RowShared, n: usize) {
 	row.count.store(n as u32, Ordering::Release);
 	row.progress.report(u32::MAX);
+}
+
+/// Ends a row (with the CTBs its `after` hook counted) when dropped, which
+/// only happens if decoding the row unwinds: the normal path forgets it
+/// and calls [`end_row`].
+struct EndRowOnUnwind<'a>(&'a RowShared);
+
+impl Drop for EndRowOnUnwind<'_> {
+	fn drop(&mut self) {
+		self.0.progress.report(u32::MAX);
+	}
 }
 
 impl Edge {

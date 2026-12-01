@@ -14,7 +14,10 @@
 //! Timestamps follow RMP's gapless convention: they start at 0 and the Opus
 //! pre-skip is reported as `encoder_delay` metadata (FFmpeg instead starts
 //! the first packet at `-pre_skip`); end trimming shows up as a shorter
-//! last packet.
+//! last packet. For Opus, the end trimming is also worked out up front from
+//! the last granule position (RFC 7845 §4.4: the EOS page's granule less
+//! the samples its packets decode to) and reported as `encoder_padding`, so
+//! decoders drop it the way they drop the pre-skip.
 //!
 //! Vorbis packet durations come from [`VorbisParser`] (each depends on the
 //! previous packet's block size). The first Vorbis packet only primes the
@@ -42,6 +45,7 @@ use crate::message::{Message, Result};
 const HEADER_LEN: usize = 27;
 const FLAG_CONTINUED: u8 = 0x01;
 const FLAG_BOS: u8 = 0x02;
+const FLAG_EOS: u8 = 0x04;
 /// Largest packet kept (a 16 MiB cover-art comment header is the realistic
 /// worst case); bigger ones are dropped as damage.
 const MAX_PACKET: usize = 16 * 1024 * 1024;
@@ -140,6 +144,8 @@ struct Logical {
 	/// Vorbis packet durations, once the setup header is in.
 	vorbis: Option<VorbisParser>,
 	pre_skip: u64,
+	/// Opus samples the last granule trims off the end (`encoder_padding`).
+	end_padding: u64,
 	partial: Vec<u8>,
 	/// The partial packet's start was lost (after a seek or a damaged page).
 	partial_broken: bool,
@@ -224,6 +230,7 @@ fn new_logical(first: &[u8], serial: u32, index: usize) -> Option<Logical> {
 		vorbis_headers,
 		vorbis: None,
 		pre_skip,
+		end_padding: 0,
 		partial: Vec::new(),
 		partial_broken: false,
 		next_pts: None,
@@ -274,12 +281,25 @@ impl OggDemuxer {
 		}
 		let data_start = data_start.unwrap_or_else(|| reader.position());
 
-		// Duration: the last granule position of the first stream.
+		// Duration: the last granule position of the first stream. Opus
+		// streams also get their end trimming from their last page.
 		let primary = logical[0].serial;
 		let mut last_granule = None;
 		if data_end != u64::MAX {
 			let resume = reader.position();
-			last_granule = find_last_granule(&mut reader, primary, data_end)?;
+			for l in logical.iter_mut() {
+				if l.serial != primary && l.mapping != Mapping::Opus {
+					continue;
+				}
+				let tail = find_tail(&mut reader, l, data_end)?;
+				if l.serial == primary {
+					last_granule = tail.granule;
+				}
+				if let Some(padding) = tail.end_padding.filter(|&p| p > 0) {
+					l.end_padding = padding;
+					l.metadata.raw.insert("encoder_padding".into(), RawValue::String(padding.to_string()));
+				}
+			}
 			reader.seek(resume)?;
 		}
 
@@ -471,8 +491,14 @@ fn handle_page(
 		// When the page is the stream's first data page and the durations
 		// add up to more than the granule, the stream starts trimmed; for
 		// any other page a granule smaller than the sum marks end trimming
-		// of the last packet (RFC 7845 §4.4).
-		if let (Some(total), Some(start)) = (total, l.next_pts) {
+		// of the last packet (RFC 7845 §4.4). An Opus EOS page reached with
+		// no running timestamp (a one-page stream, or another stream after a
+		// seek) starts where the known end padding puts it.
+		let start = l.next_pts.or_else(|| {
+			let eos = page.flags & FLAG_EOS != 0 && l.mapping == Mapping::Opus && l.end_padding > 0;
+			total.filter(|_| eos).and_then(|t| (g + l.end_padding).checked_sub(t))
+		});
+		if let (Some(total), Some(start)) = (total, start) {
 			if start + total > g && g >= start {
 				// End trimming: packets start where the previous ended.
 				let mut t = start;
@@ -573,31 +599,99 @@ fn take_header(l: &mut Logical, packet: &[u8], container: Option<&mut Metadata>)
 	}
 }
 
-/// Last granule position of stream `serial`, searched backward from the end.
-fn find_last_granule(reader: &mut BufferedReader, serial: u32, end: u64) -> Result<Option<u64>> {
+/// What the end of a logical stream says about its length.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Tail {
+	/// The last granule position.
+	granule: Option<u64>,
+	/// Opus only: samples the EOS page's granule cuts off its last packet
+	/// (`None` when the page's packets could not all be timed).
+	end_padding: Option<u64>,
+}
+
+/// Last granule position of stream `l`, searched backward from the end,
+/// and for Opus the end trimming it implies: the packets completing on the
+/// EOS page start at the previous page's granule, so their decoded length
+/// past the EOS granule is padding (RFC 7845 §4.4, FFmpeg's
+/// `opus_packet` end trimming).
+fn find_tail(reader: &mut BufferedReader, l: &Logical, end: u64) -> Result<Tail> {
 	let mut start = end.saturating_sub(64 * 1024);
 	loop {
 		reader.seek(start)?;
-		let mut last = None;
+		let mut tail = Tail::default();
+		// Granule of the previous granule-bearing page, and the pages from
+		// it on (it may hold the start of a packet that ends later).
+		let mut previous: Option<u64> = None;
+		let mut span: Vec<Page> = Vec::new();
 		let mut guard = 0;
 		while guard < 4096 && sync(reader)? {
 			guard += 1;
-			match next_page(reader)? {
-				Some(page) => {
-					if page.serial == serial {
-						if let Some(g) = page.granule {
-							last = Some(g);
-						}
-					}
-				}
-				None => break,
+			let Some(page) = next_page(reader)? else { break };
+			if page.serial != l.serial {
+				continue;
 			}
+			let granule = page.granule;
+			let eos = page.flags & FLAG_EOS != 0;
+			span.push(page);
+			let Some(g) = granule else { continue };
+			tail.granule = Some(g);
+			tail.end_padding = None;
+			if l.mapping == Mapping::Opus && eos {
+				tail.end_padding = previous.and_then(|p| {
+					let total = span_samples(&l.parameters, &span)?;
+					Some((p + total).saturating_sub(g).min(total))
+				});
+			}
+			previous = Some(g);
+			span = span.split_off(span.len() - 1);
 		}
-		if last.is_some() || start == 0 || end - start >= TAIL_SEARCH {
-			return Ok(last);
+		let padding_pending = l.mapping == Mapping::Opus && tail.end_padding.is_none();
+		let done = tail.granule.is_some() && !padding_pending;
+		if done || start == 0 || end - start >= TAIL_SEARCH {
+			return Ok(tail);
 		}
 		start = start.saturating_sub(64 * 1024);
 	}
+}
+
+/// Opus samples of the audio packets that complete on `span`'s pages after
+/// the first one (whose last granule is where they start). `None` if one
+/// of them cannot be timed or its start lies before the span.
+fn span_samples(parameters: &Parameters, span: &[Page]) -> Option<u64> {
+	let mut total = 0u64;
+	let mut packet: Vec<u8> = Vec::new();
+	let mut whole = span.first()?.flags & FLAG_CONTINUED == 0;
+	for (i, page) in span.iter().enumerate() {
+		if i > 0 && page.flags & FLAG_CONTINUED == 0 {
+			packet.clear();
+			whole = true;
+		}
+		let mut offset = 0usize;
+		for &lace in &page.lacing {
+			let seg = page.body.get(offset..offset + usize::from(lace))?;
+			offset += usize::from(lace);
+			// The TOC and frame-count bytes time a packet; eight bytes also
+			// tell the `OpusHead` / `OpusTags` headers apart.
+			if packet.len() < 8 {
+				packet.extend_from_slice(&seg[..seg.len().min(8 - packet.len())]);
+			}
+			if lace == 255 {
+				continue;
+			}
+			if i > 0 {
+				let header = packet.starts_with(b"OpusHead") || packet.starts_with(b"OpusTags");
+				if !whole && !header {
+					return None;
+				}
+				if !header && !packet.is_empty() {
+					total += packet_samples(parameters, &packet)?.0;
+				}
+			}
+			packet.clear();
+			whole = true;
+		}
+	}
+	Some(total)
 }
 
 impl Demuxer for OggDemuxer {
