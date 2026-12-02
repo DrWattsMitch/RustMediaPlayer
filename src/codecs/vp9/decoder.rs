@@ -19,6 +19,7 @@ use super::residual::{self, DCT_DCT, TokenCounts};
 use super::tables::{AC_QLOOKUP, DC_QLOOKUP, KF_PARTITION_PROBS};
 use super::transform;
 use super::{Mv, PARTITION_CONTEXT, PARTITION_TREE, SS_SIZE, SUBSIZE, bs, uv_tx_size};
+use crate::codecs::resilience::{ErrorPolicy, ErrorStats, Recovery, default_error_policy};
 use crate::core::{
 	self, BufferPool, CodecPrivate, CodecState, DecodeOut, Frame, FrameBuffer, Keyframe, Packet,
 	Parameters, PlaneRef, Pooled, State, VecPool, VideoFrame, VideoState, video,
@@ -942,6 +943,9 @@ pub struct Vp9DecoderState {
 	/// Off by default: the filter is only ~20% of the work and the row
 	/// hand-over costs about as much (see `docs/THREADING.md`).
 	row_pipeline: bool,
+	/// Error policy and concealment state, used by [`Vp9Decoder`]
+	/// ([`Self::decode_packet`] itself always returns errors).
+	recovery: Recovery,
 }
 
 /// Per-frame arrays kept between frames so decoding a frame doesn't
@@ -1007,10 +1011,75 @@ impl Vp9DecoderState {
 		self
 	}
 
+	/// What [`Vp9Decoder`] does with a packet that fails to decode.
+	pub fn with_error_policy(mut self, policy: ErrorPolicy) -> Self {
+		self.recovery.set_policy(policy);
+		self
+	}
+
+	pub fn error_policy(&self) -> ErrorPolicy {
+		self.recovery.policy()
+	}
+
+	/// Decode errors, skipped packets and concealed pictures so far.
+	pub fn error_stats(&self) -> ErrorStats {
+		self.recovery.stats()
+	}
+
 	/// Forgets every reference (after a seek, decoding restarts at the next
 	/// key frame).
 	pub fn reset(&mut self) {
-		*self = Self::with_threads(self.threads).with_row_pipeline(self.row_pipeline);
+		self.drop_references();
+		self.recovery.restart();
+	}
+
+	/// Back to a fresh decoder (references, probabilities, segmentation),
+	/// keeping the settings, buffer pools and error state.
+	fn drop_references(&mut self) {
+		let fresh = Self {
+			threads: self.threads,
+			row_pipeline: self.row_pipeline,
+			tile_pool: std::mem::take(&mut self.tile_pool),
+			tile_pool_wide: std::mem::take(&mut self.tile_pool_wide),
+			planes: std::mem::take(&mut self.planes),
+			planes_wide: std::mem::take(&mut self.planes_wide),
+			recovery: std::mem::take(&mut self.recovery),
+			..Self::default()
+		};
+		*self = fresh;
+	}
+
+	/// [`Self::decode_packet`] under the error policy: pictures to show,
+	/// with concealed ones (marked [`VideoFrame::corrupt`]) in place of
+	/// packets that failed or were skipped while waiting for a key frame.
+	fn decode_resilient(&mut self, packet: &Packet) -> Result<Vec<Frame>> {
+		let key = header::is_key_frame(&packet.data);
+		if !self.recovery.admits(key) {
+			return Ok(self.recovery.skipped(packet.pts));
+		}
+		let pictures = match self.decode_packet(&packet.data) {
+			Ok(p) => p,
+			Err(e) => {
+				if self.recovery.policy() == ErrorPolicy::Conceal {
+					self.drop_references();
+				}
+				return self.recovery.failed(e, packet.pts, "vp9");
+			}
+		};
+		if key {
+			self.recovery.resynced();
+		}
+		let mut frames = Vec::with_capacity(pictures.len());
+		for pic in pictures {
+			let pixel = pic.pixel().ok_or(Message::Codec(if pic.rgb() {
+				"vp9: 10/12-bit sRGB output is not supported"
+			} else {
+				"vp9: 4:4:0 output is not supported"
+			}))?;
+			frames.push(Frame::Video(pic.to_frame(pixel, packet.pts)));
+		}
+		self.recovery.decoded(&frames);
+		Ok(frames)
 	}
 
 	/// Decodes one packet (a frame or a superframe); returns the pictures
@@ -1248,12 +1317,26 @@ impl<P: Px> FrameDecoder<P> {
 	}
 }
 
+/// [`core::Decoder`] for `vp9`. Bad packets are handled by the error
+/// policy ([`crate::codecs::resilience`]): concealed by default.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Vp9Decoder;
+pub struct Vp9Decoder {
+	/// `None`: [`default_error_policy`] when the state is created.
+	policy: Option<ErrorPolicy>,
+}
 
 impl Vp9Decoder {
 	pub fn new() -> Self {
-		Self
+		Self::default()
+	}
+
+	pub fn with_error_policy(policy: ErrorPolicy) -> Self {
+		Self { policy: Some(policy) }
+	}
+
+	fn new_state(&self) -> Vp9DecoderState {
+		Vp9DecoderState::with_threads(crate::codecs::threading::default_threads())
+			.with_error_policy(self.policy.unwrap_or_else(default_error_policy))
 	}
 }
 
@@ -1271,9 +1354,7 @@ impl core::Decoder for Vp9Decoder {
 				dts: None,
 				last_pts: None,
 			},
-			private: CodecPrivate::Vp9(Box::new(Vp9DecoderState::with_threads(
-				crate::codecs::threading::default_threads(),
-			))),
+			private: CodecPrivate::Vp9(Box::new(self.new_state())),
 		})
 	}
 
@@ -1282,26 +1363,21 @@ impl core::Decoder for Vp9Decoder {
 			return Err(Message::Codec("vp9 decoder requires a video state"));
 		};
 		if !matches!(video.private, CodecPrivate::Vp9(_)) {
-			video.private = CodecPrivate::Vp9(Box::new(Vp9DecoderState::with_threads(
-				crate::codecs::threading::default_threads(),
-			)));
+			video.private = CodecPrivate::Vp9(Box::new(self.new_state()));
 		}
 		let CodecPrivate::Vp9(dec) = &mut video.private else {
 			return Err(Message::Codec("vp9 decoder state missing"));
 		};
-		let pictures = dec.decode_packet(&packet.data)?;
-		let mut frames = Vec::with_capacity(pictures.len());
-		for pic in pictures {
-			let pixel = pic.pixel().ok_or(Message::Codec(if pic.rgb() {
-				"vp9: 10/12-bit sRGB output is not supported"
-			} else {
-				"vp9: 4:4:0 output is not supported"
-			}))?;
-			video.width = pic.width();
-			video.height = pic.height();
-			video.pixel = pixel.clone();
-			video.has_keyframe |= pic.key_frame();
-			frames.push(Frame::Video(pic.to_frame(pixel, packet.pts)));
+		let frames = dec.decode_resilient(&packet)?;
+		for frame in &frames {
+			if let Frame::Video(v) = frame {
+				if !v.corrupt {
+					video.width = v.width;
+					video.height = v.height;
+					video.pixel = v.pixel.clone();
+					video.has_keyframe |= v.keyframe == Keyframe::Key;
+				}
+			}
 		}
 		Ok(DecodeOut { value: frames })
 	}

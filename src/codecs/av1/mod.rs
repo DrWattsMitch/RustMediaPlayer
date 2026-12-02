@@ -11,6 +11,7 @@ pub mod encoder;
 
 pub use dav1d::{Layout, Picture};
 
+use crate::codecs::resilience::{ErrorPolicy, ErrorStats, Recovery, default_error_policy};
 use crate::codecs::threading;
 use crate::core::Keyframe;
 use crate::core::{
@@ -27,6 +28,10 @@ pub struct Av1DecoderState {
 	/// `configOBUs` from the `av1C` box, sent ahead of the first packet.
 	config_obus: Vec<u8>,
 	time_base: Option<TimeBase>,
+	/// From the last sequence header seen: every frame is a key frame.
+	reduced_still_picture: bool,
+	/// Error policy and concealment state, used by [`Av1Decoder`].
+	recovery: Recovery,
 }
 
 impl std::fmt::Debug for Av1DecoderState {
@@ -45,6 +50,8 @@ impl Clone for Av1DecoderState {
 			threads: self.threads,
 			config_obus: self.config_obus.clone(),
 			time_base: self.time_base,
+			reduced_still_picture: self.reduced_still_picture,
+			recovery: self.recovery.clone(),
 		}
 	}
 }
@@ -59,7 +66,27 @@ impl Av1DecoderState {
 		} else {
 			Vec::new()
 		};
-		Self { ctx: None, threads, config_obus, time_base: None }
+		let mut reduced_still_picture = false;
+		is_key_temporal_unit(&config_obus, &mut reduced_still_picture);
+		Self {
+			ctx: None,
+			threads,
+			config_obus,
+			time_base: None,
+			reduced_still_picture,
+			recovery: Recovery::default(),
+		}
+	}
+
+	/// What [`Av1Decoder`] does with a packet that fails to decode.
+	pub fn with_error_policy(mut self, policy: ErrorPolicy) -> Self {
+		self.recovery.set_policy(policy);
+		self
+	}
+
+	/// Decode errors, skipped packets and concealed pictures so far.
+	pub fn error_stats(&self) -> ErrorStats {
+		self.recovery.stats()
 	}
 
 	fn context(&mut self) -> Result<&mut dav1d::Context> {
@@ -92,7 +119,79 @@ impl Av1DecoderState {
 		if let Some(c) = self.ctx.as_mut() {
 			c.flush();
 		}
+		self.recovery.restart();
 	}
+
+	/// Pictures still in rav1d's frame threads after a failure, then a
+	/// fresh context (re-sent the `av1C` sequence header) for the resync:
+	/// dav1d keeps a broken context's error and references, so it is closed.
+	fn salvage(&mut self) -> Vec<Picture> {
+		let rescued = self.ctx.as_mut().and_then(|c| c.flush_out().ok()).unwrap_or_default();
+		self.ctx = None;
+		rescued
+	}
+}
+
+/// Whether a temporal unit starts with a key frame: the first frame header
+/// (`OBU_FRAME` or `OBU_FRAME_HEADER`) has `show_existing_frame = 0` and
+/// `frame_type = KEY_FRAME`, or the sequence is a reduced still picture
+/// (spec §5.3, §5.5, §5.9.2). Sequence headers on the way update
+/// `reduced_still`. Only the OBU headers and the first bits are read.
+fn is_key_temporal_unit(data: &[u8], reduced_still: &mut bool) -> bool {
+	const OBU_SEQUENCE_HEADER: u8 = 1;
+	const OBU_FRAME_HEADER: u8 = 3;
+	const OBU_FRAME: u8 = 6;
+	let mut at = 0usize;
+	while at < data.len() {
+		let header = data[at];
+		if header & 0x80 != 0 {
+			return false; // forbidden bit
+		}
+		let kind = (header >> 3) & 0xF;
+		let extension = header & 0x04 != 0;
+		let has_size = header & 0x02 != 0;
+		at += 1 + usize::from(extension);
+		let size = if has_size {
+			let Some((size, len)) = leb128(data.get(at..).unwrap_or_default()) else { return false };
+			at += len;
+			size
+		} else {
+			data.len().saturating_sub(at)
+		};
+		let Some(payload) = at.checked_add(size).and_then(|end| data.get(at..end)) else {
+			return false;
+		};
+		match kind {
+			// seq_profile (3), still_picture (1), reduced_still_picture_header (1)
+			OBU_SEQUENCE_HEADER => {
+				if let Some(&b) = payload.first() {
+					*reduced_still = b & 0x08 != 0;
+				}
+			}
+			OBU_FRAME | OBU_FRAME_HEADER => {
+				if *reduced_still {
+					return true;
+				}
+				// show_existing_frame (1), frame_type (2): KEY_FRAME is 0.
+				return payload.first().is_some_and(|&b| b & 0xE0 == 0);
+			}
+			_ => {}
+		}
+		at += size;
+	}
+	false
+}
+
+/// An unsigned LEB128 value (at most 8 bytes, spec §4.10.5) and its length.
+fn leb128(data: &[u8]) -> Option<(usize, usize)> {
+	let mut value = 0u64;
+	for (i, &b) in data.iter().take(8).enumerate() {
+		value |= u64::from(b & 0x7F) << (7 * i);
+		if b & 0x80 == 0 {
+			return usize::try_from(value).ok().map(|v| (v, i + 1));
+		}
+	}
+	None
 }
 
 fn pixel_of(p: &Picture) -> video::Pixel {
@@ -107,20 +206,34 @@ fn pixel_of(p: &Picture) -> video::Pixel {
 
 /// [`core::Decoder`] for `av1`: one temporal unit per packet in, decoded
 /// pictures out in presentation order (planar YUV, 8 or 10/12-bit).
+/// Bad packets are handled by the error policy
+/// ([`crate::codecs::resilience`]): concealed by default.
 #[derive(Debug, Clone, Default)]
 pub struct Av1Decoder {
 	threads: usize,
+	/// `None`: [`default_error_policy`] when the state is created.
+	policy: Option<ErrorPolicy>,
 }
 
 impl Av1Decoder {
 	pub fn new() -> Self {
-		Self { threads: 0 }
+		Self::default()
 	}
 
 	/// Worker threads for rav1d (0: [`threading::default_threads`], which
 	/// honours `RMP_THREADS`).
 	pub fn with_threads(threads: usize) -> Self {
-		Self { threads }
+		Self { threads, policy: None }
+	}
+
+	pub fn with_error_policy(mut self, policy: ErrorPolicy) -> Self {
+		self.policy = Some(policy);
+		self
+	}
+
+	fn new_state(&self, extradata: &[u8]) -> Av1DecoderState {
+		Av1DecoderState::new(extradata, self.thread_count())
+			.with_error_policy(self.policy.unwrap_or_else(default_error_policy))
 	}
 
 	fn thread_count(&self) -> usize {
@@ -128,27 +241,83 @@ impl Av1Decoder {
 	}
 }
 
-fn to_frames(video: &mut VideoState, pictures: Vec<Picture>, base: Option<TimeBase>) -> Vec<Frame> {
+fn to_frames(pictures: Vec<Picture>, base: Option<TimeBase>) -> Vec<Frame> {
 	pictures
 		.into_iter()
 		.map(|p| {
-			let pixel = pixel_of(&p);
-			video.width = p.width as u32;
-			video.height = p.height as u32;
-			video.pixel = pixel.clone();
-			video.has_keyframe |= p.keyframe;
 			let pts = base.filter(|_| p.timestamp >= 0).map(|b| Time::new(p.timestamp as u64, b));
 			let key = if p.keyframe { Keyframe::Key } else { Keyframe::NonKey };
-			Frame::Video(VideoFrame::from_packed(
-				p.data,
-				p.width as u32,
-				p.height as u32,
-				pixel,
-				key,
-				pts,
-			))
+			let (w, h, pixel) = (p.width as u32, p.height as u32, pixel_of(&p));
+			Frame::Video(VideoFrame::from_packed(p.data, w, h, pixel, key, pts))
 		})
 		.collect()
+}
+
+/// The stream's shape from the decoded pictures (concealed ones repeat an
+/// earlier picture and tell nothing new).
+fn note_shape(video: &mut VideoState, frames: &[Frame]) {
+	for frame in frames {
+		if let Frame::Video(v) = frame {
+			if !v.corrupt {
+				video.width = v.width;
+				video.height = v.height;
+				video.pixel = v.pixel.clone();
+				video.has_keyframe |= v.keyframe == Keyframe::Key;
+			}
+		}
+	}
+}
+
+impl Av1DecoderState {
+	/// One packet under the error policy: decoded pictures, with a
+	/// concealed one (marked [`VideoFrame::corrupt`]) in place of a packet
+	/// that failed or was skipped while waiting for a key frame.
+	fn decode_resilient(&mut self, packet: &Packet) -> Result<Vec<Frame>> {
+		if let Some(t) = packet.pts {
+			self.time_base = Some(t.base());
+		}
+		let ts = packet.pts.map_or(-1, |t| t.ticks() as i64);
+		let key = is_key_temporal_unit(&packet.data, &mut self.reduced_still_picture);
+		if !self.recovery.admits(key) {
+			return Ok(self.recovery.skipped(packet.pts));
+		}
+		// Failing to open the decoder is not the stream's fault: no concealing.
+		self.context()?;
+		let base = self.time_base;
+		match self.decode_packet(&packet.data, ts) {
+			Ok(pictures) => {
+				if key {
+					self.recovery.resynced();
+				}
+				let frames = to_frames(pictures, base);
+				self.recovery.decoded(&frames);
+				Ok(frames)
+			}
+			Err(e) => {
+				let mut frames = Vec::new();
+				if self.recovery.policy() == ErrorPolicy::Conceal {
+					// Pictures of earlier, good packets still in flight come
+					// out first, then the concealed one for this packet.
+					frames = to_frames(self.salvage(), base);
+					self.recovery.decoded(&frames);
+				}
+				frames.extend(self.recovery.failed(e, packet.pts, "av1")?);
+				Ok(frames)
+			}
+		}
+	}
+
+	fn drain_resilient(&mut self) -> Result<Vec<Frame>> {
+		match self.drain() {
+			Ok(pictures) => Ok(to_frames(pictures, self.time_base)),
+			// Frame threads can report a bad packet only now; nothing
+			// follows to conceal for, so the queued pictures are lost.
+			Err(e) => {
+				self.ctx = None;
+				self.recovery.failed(e, None, "av1").map(|_| Vec::new())
+			}
+		}
+	}
 }
 
 impl core::Decoder for Av1Decoder {
@@ -165,10 +334,7 @@ impl core::Decoder for Av1Decoder {
 				dts: None,
 				last_pts: None,
 			},
-			private: CodecPrivate::Av1(Box::new(Av1DecoderState::new(
-				&parameters.extradata,
-				self.thread_count(),
-			))),
+			private: CodecPrivate::Av1(Box::new(self.new_state(&parameters.extradata))),
 		})
 	}
 
@@ -177,19 +343,15 @@ impl core::Decoder for Av1Decoder {
 			return Err(Message::Codec("av1 decoder requires a video state"));
 		};
 		if !matches!(video.private, CodecPrivate::Av1(_)) {
-			let dec = Av1DecoderState::new(&video.codec_state.extradata, self.thread_count());
+			let dec = self.new_state(&video.codec_state.extradata);
 			video.private = CodecPrivate::Av1(Box::new(dec));
 		}
 		let CodecPrivate::Av1(dec) = &mut video.private else {
 			return Err(Message::Codec("av1 decoder state missing"));
 		};
-		if let Some(t) = packet.pts {
-			dec.time_base = Some(t.base());
-		}
-		let ts = packet.pts.map_or(-1, |t| t.ticks() as i64);
-		let pictures = dec.decode_packet(&packet.data, ts)?;
-		let base = dec.time_base;
-		Ok(DecodeOut { value: to_frames(video, pictures, base) })
+		let frames = dec.decode_resilient(&packet)?;
+		note_shape(video, &frames);
+		Ok(DecodeOut { value: frames })
 	}
 
 	fn flush(&self, state: &mut State) -> Result<DecodeOut> {
@@ -197,8 +359,8 @@ impl core::Decoder for Av1Decoder {
 		let CodecPrivate::Av1(dec) = &mut video.private else {
 			return Ok(DecodeOut { value: Vec::new() });
 		};
-		let pictures = dec.drain()?;
-		let base = dec.time_base;
-		Ok(DecodeOut { value: to_frames(video, pictures, base) })
+		let frames = dec.drain_resilient()?;
+		note_shape(video, &frames);
+		Ok(DecodeOut { value: frames })
 	}
 }

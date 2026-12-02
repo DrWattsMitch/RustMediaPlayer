@@ -520,6 +520,32 @@ pub fn parse_compressed(
 	Ok(c)
 }
 
+/// Whether a packet (frame or superframe) starts with a key frame, from
+/// its first bytes only: frame marker, profile, `show_existing_frame`,
+/// `frame_type` and the sync code (spec §6.2). Decoding can restart here
+/// after an error.
+pub fn is_key_frame(packet: &[u8]) -> bool {
+	let Some(&frame) = split_superframe(packet).first() else { return false };
+	if frame.len() < 4 {
+		return false;
+	}
+	let mut b = BitReader::new(frame);
+	if b.bits(2) != 2 {
+		return false;
+	}
+	let profile = b.bits(1) | b.bits(1) << 1;
+	if profile == 3 && b.bit() {
+		return false; // reserved bit set: profile > 3
+	}
+	if b.bit() {
+		return false; // show_existing_frame
+	}
+	let key = !b.bit();
+	let _show_frame = b.bit();
+	let _error_resilient = b.bit();
+	key && sync_code(&mut b).is_ok()
+}
+
 /// Splits a packet into frames using the superframe index (Annex B); a
 /// packet without an index is one frame.
 pub fn split_superframe(data: &[u8]) -> Vec<&[u8]> {

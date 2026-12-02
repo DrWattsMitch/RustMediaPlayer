@@ -117,12 +117,21 @@ impl Context {
 	/// Returns the pictures still held back for reordering/threading.
 	pub fn flush_out(&mut self) -> Result<Vec<Picture>, i32> {
 		let mut pictures = Vec::new();
-		// Without new data, dav1d drains its frame-thread queue.
+		// Without new data, dav1d drains its frame-thread queue. The first
+		// `dav1d_get_picture` after `dav1d_send_data` only arms drain mode
+		// (and returns EAGAIN), so stop after two empty rounds, not one;
+		// this matters after a failed send, where nothing has armed it yet.
+		let mut idle = 0;
 		for _ in 0..64 {
 			let before = pictures.len();
 			self.drain(&mut pictures)?;
 			if pictures.len() == before {
-				break;
+				idle += 1;
+				if idle == 2 {
+					break;
+				}
+			} else {
+				idle = 0;
 			}
 		}
 		Ok(pictures)

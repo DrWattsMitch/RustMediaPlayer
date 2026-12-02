@@ -90,3 +90,71 @@ fn damaged_av1_packets_error_without_panicking() {
 		let _ = decoder.decode(&mut state, packet);
 	}
 }
+
+mod error_policy {
+	use super::*;
+	use rmp::codecs::av1::Av1Decoder;
+	use rmp::codecs::resilience::ErrorPolicy;
+	use rmp::core::{Decoder, Packet};
+
+	fn packets() -> (rmp::core::Stream, Vec<Packet>) {
+		let mut d = Mp4Demuxer::new(memory(fixture("av1/aom_96x64.mp4"))).unwrap();
+		let stream = d.streams().by_kind(StreamKind::Video)[0].clone();
+		let packets =
+			crate::common::read_all(&mut d).into_iter().filter(|p| p.stream_id == stream.id).collect();
+		(stream, packets)
+	}
+
+	/// Every picture, in output order (frame threads delay them).
+	fn run(
+		decoder: &Av1Decoder,
+		stream: &rmp::core::Stream,
+		packets: &[Packet],
+	) -> rmp::Result<Vec<VideoFrame>> {
+		let mut state = decoder.create_state(&stream.parameters);
+		let mut out = Vec::new();
+		let mut push = |frames: Vec<Frame>| {
+			out.extend(frames.into_iter().map(|f| match f {
+				Frame::Video(v) => v,
+				_ => panic!("video expected"),
+			}))
+		};
+		for p in packets {
+			push(decoder.decode(&mut state, p.clone())?.value);
+		}
+		push(decoder.flush(&mut state)?.value);
+		Ok(out)
+	}
+
+	#[test]
+	fn a_bad_temporal_unit_is_concealed_until_the_next_key_frame() {
+		let (stream, packets) = packets();
+		let n = packets.len();
+		let bad = 3;
+		let mut damaged: Vec<Packet> = packets.iter().chain(&packets).cloned().collect();
+		damaged[bad].data.truncate(3);
+		// Decoding restarts at the next key frame (the stream has one every
+		// five temporal units).
+		let resync = (bad + 1..2 * n).find(|&i| damaged[i].keyframe).unwrap();
+		assert!(resync < n);
+		for threads in [1, 3] {
+			let decoder = Av1Decoder::with_threads(threads).with_error_policy(ErrorPolicy::Conceal);
+			let clean = run(&decoder, &stream, &packets).unwrap();
+			assert_eq!(clean.len(), n, "one picture per temporal unit");
+			let out = run(&decoder, &stream, &damaged).unwrap();
+			assert_eq!(out.len(), 2 * n, "threads {threads}: frame count kept");
+			for (i, f) in out.iter().enumerate() {
+				if i < bad || i >= resync {
+					assert!(!f.corrupt, "threads {threads} frame {i}");
+					assert!(f.data() == clean[i % n].data(), "threads {threads} frame {i}");
+				} else {
+					assert!(f.corrupt, "threads {threads} frame {i}");
+					assert_eq!(f.pts, damaged[i].pts);
+					assert!(f.data() == clean[bad - 1].data(), "threads {threads} frame {i}");
+				}
+			}
+			let strict = Av1Decoder::with_threads(threads).with_error_policy(ErrorPolicy::Strict);
+			assert!(run(&strict, &stream, &damaged).is_err());
+		}
+	}
+}

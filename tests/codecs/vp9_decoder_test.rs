@@ -301,3 +301,98 @@ fn output_frames_share_and_recycle_decoder_buffers() {
 	assert!(stats.allocated <= 3 * 9, "{stats:?}");
 	assert!(stats.reused > 0, "{stats:?}");
 }
+
+mod error_policy {
+	use super::*;
+	use rmp::codecs::resilience::ErrorPolicy;
+	use rmp::codecs::vp9::{Vp9Decoder, header};
+	use rmp::core::{Decoder, Packet};
+
+	fn packets(name: &str) -> (rmp::core::Stream, Vec<Packet>) {
+		let mut demuxer = MkvDemuxer::new(memory(fixture(&format!("vp9/{name}.webm")))).unwrap();
+		let stream = demuxer.streams().by_kind(StreamKind::Video)[0].clone();
+		let packets = crate::common::read_all(&mut demuxer)
+			.into_iter()
+			.filter(|p| p.stream_id == stream.id)
+			.collect();
+		(stream, packets)
+	}
+
+	/// The pictures each packet yields.
+	fn run(
+		policy: ErrorPolicy,
+		stream: &rmp::core::Stream,
+		packets: &[Packet],
+	) -> rmp::Result<Vec<Vec<VideoFrame>>> {
+		let decoder = Vp9Decoder::with_error_policy(policy);
+		let mut state = decoder.create_state(&stream.parameters);
+		let mut out = Vec::new();
+		for p in packets {
+			let frames = decoder.decode(&mut state, p.clone())?.value;
+			out.push(
+				frames
+					.into_iter()
+					.map(|f| match f {
+						Frame::Video(v) => v,
+						_ => panic!("video expected"),
+					})
+					.collect(),
+			);
+		}
+		Ok(out)
+	}
+
+	#[test]
+	fn key_frames_are_found_from_the_first_bytes() {
+		let (_, packets) = packets("altref_176x144");
+		assert!(header::is_key_frame(&packets[0].data));
+		assert!(packets[1..].iter().all(|p| !header::is_key_frame(&p.data)));
+		assert!(!header::is_key_frame(&packets[0].data[..3]));
+	}
+
+	#[test]
+	fn a_bad_packet_is_concealed_until_the_next_key_frame() {
+		for name in ["altref_176x144", "tiles_512x128", "p2_420_12bit_99x61"] {
+			let (stream, packets) = packets(name);
+			let n = packets.len();
+			let clean = run(ErrorPolicy::Conceal, &stream, &packets).unwrap();
+			assert!(clean.iter().flatten().all(|f| !f.corrupt));
+			// The stream twice: the second copy starts with a key frame.
+			let bad = 3;
+			let mut damaged: Vec<Packet> = packets.iter().chain(&packets).cloned().collect();
+			damaged[bad].data.truncate(3);
+			let out = run(ErrorPolicy::Conceal, &stream, &damaged).unwrap();
+			let last_good = clean[..bad].iter().flatten().last().unwrap().data();
+			for (i, frames) in out.iter().enumerate() {
+				if i < bad || i >= n {
+					let want = &clean[i % n];
+					assert_eq!(frames.len(), want.len(), "{name} packet {i}");
+					for (f, w) in frames.iter().zip(want) {
+						assert!(!f.corrupt, "{name} packet {i}");
+						assert!(f.data() == w.data(), "{name} packet {i} after resync");
+					}
+				} else {
+					// One repeat of the last good picture per lost packet.
+					let [f] = frames.as_slice() else { panic!("{name} packet {i}: one frame") };
+					assert!(f.corrupt && f.keyframe == Keyframe::NonKey, "{name} packet {i}");
+					assert_eq!(f.pts, damaged[i].pts);
+					assert!(f.data() == last_good, "{name} packet {i}: last good picture");
+				}
+			}
+			// Strict stops at the bad packet.
+			assert!(run(ErrorPolicy::Strict, &stream, &damaged).is_err());
+		}
+	}
+
+	#[test]
+	fn a_stream_starting_mid_gop_waits_for_a_key_frame() {
+		let (stream, packets) = packets("altref_176x144");
+		let mut late: Vec<Packet> = packets[2..].to_vec();
+		late.extend(packets.iter().cloned());
+		let out = run(ErrorPolicy::Conceal, &stream, &late).unwrap();
+		// Nothing decoded yet means nothing to repeat.
+		assert!(out[..packets.len() - 2].iter().all(Vec::is_empty));
+		let clean = run(ErrorPolicy::Conceal, &stream, &packets).unwrap();
+		assert_eq!(out[packets.len() - 2..].iter().flatten().count(), clean.iter().flatten().count());
+	}
+}

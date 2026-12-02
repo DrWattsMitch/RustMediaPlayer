@@ -48,6 +48,7 @@ use crate::codecs::flac::FlacEncoder;
 use crate::codecs::h264::H264Encoder;
 use crate::codecs::opus::OpusEncoder;
 use crate::codecs::pcm::PcmCodec;
+use crate::codecs::resilience::{ErrorPolicy, with_default_error_policy};
 use crate::codecs::threading;
 use crate::container::mkv::tracks::mux_codec;
 use crate::container::mp4::codec::muxer_supports;
@@ -128,6 +129,10 @@ pub struct Options {
 	/// automatic ([`threading::default_threads`]); `1`: everything on the
 	/// calling thread.
 	pub threads: Option<usize>,
+	/// `-xerror`: stop at the first decode error instead of concealing
+	/// (VP9 and AV1; see [`crate::codecs::resilience`]). `None`: the
+	/// default policy.
+	pub error_policy: Option<ErrorPolicy>,
 }
 
 /// What a finished transcode did.
@@ -165,7 +170,7 @@ pub fn parse_sample_format(name: &str) -> Option<(SampleFormat, SampleLayout)> {
 impl Options {
 	/// Options that take no value.
 	pub fn is_flag(option: &str) -> bool {
-		matches!(option, "-an" | "-vn" | "-sn")
+		matches!(option, "-an" | "-vn" | "-sn" | "-xerror")
 	}
 
 	/// `true` for every option [`Options::apply`] understands.
@@ -233,6 +238,7 @@ impl Options {
 			"-an" => self.no_audio = true,
 			"-vn" => self.no_video = true,
 			"-sn" => self.no_subtitles = true,
+			"-xerror" => self.error_policy = Some(ErrorPolicy::Strict),
 			// FFmpeg's encoder library names select RMP's own encoders.
 			"-c:a" | "-acodec" => {
 				let v = need()?;
@@ -838,8 +844,10 @@ fn keeps_subtitles(ext: &str, stream: &Stream) -> bool {
 pub fn transcode(input: &str, output: &str, options: &Options) -> Result<Summary> {
 	// `-threads` applies to this transcode's decoders, not process-wide.
 	threading::with_default_threads(options.threads.unwrap_or(0), || {
-		let threads = threading::default_threads();
-		transcode_with(input, output, options, threads)
+		with_default_error_policy(options.error_policy, || {
+			let threads = threading::default_threads();
+			transcode_with(input, output, options, threads)
+		})
 	})
 }
 

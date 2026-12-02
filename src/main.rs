@@ -39,6 +39,8 @@ Global options:
   -threads <n|auto>     threads per decoder (H.264/HEVC frames, VP9 tiles) and, above 1,
                         demux / decode / encode on threads of their own
                         (default auto: CPU count; 1 = single-threaded)
+  -xerror               stop at the first video decode error (default: conceal from the
+                        last good picture and resync at the next key frame; VP9, AV1)
   --show                list packets when inspecting
   -h, --help            this help;  --version  the version
 
