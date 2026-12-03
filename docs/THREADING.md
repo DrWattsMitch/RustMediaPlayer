@@ -6,14 +6,15 @@ safe Rust (`std::thread`, `std::thread::scope`, `mpsc` channels, `Arc`,
 **bit-identical** for every thread count: the tests decode every H.264,
 HEVC and VP9 fixture with 1, 2, 3 and 8 threads and compare, damaged
 streams included, and the pipelined transcode is checked byte-for-byte
-against the serial one.
+against the serial one. Multi-stream transcodes are byte-identical across
+thread counts too, through the muxer's DTS interleaving queue.
 
 | Where | Model (FFmpeg equivalent) | Code |
 | --- | --- | --- |
 | H.264 decoder | frame threading: picture N+1 waits only for the reference rows it reads (`pthread_frame.c`, `ff_thread_await_progress`) | `codecs/h264/decoder.rs`, `dpb.rs` (`PicData`) |
 | HEVC decoder | frame threading with per-CTB-row progress, plus optional WPP row threading from the entry points (`hevc_refs.c` / `pthread_frame.c`; `hls_decode_entry_wpp`) | `codecs/hevc/decoder.rs`, `picture.rs` (`RefPic`), `filter.rs` (`advance`), `wpp.rs` |
 | VP9 decoder | tile-column threading, with the loop filter running one superblock row behind (`vp9.c: decode_tiles_mt` + `loopfilter_proc`) | `codecs/vp9/tile_threads.rs` |
-| `transcode` / CLI | demux, decode and encode+mux on separate threads (FFmpeg 7's threaded `ffmpeg`) | `transcode.rs` (`run_pipelined`) |
+| `transcode` / CLI | demux, decode and encode+mux on separate threads (FFmpeg 7's threaded `ffmpeg`), DTS-interleaved muxing (`av_interleaved_write_frame`) | `transcode.rs` (`run_pipelined`), `container/interleave.rs`, `io/output.rs` |
 | shared | `Progress`, `WorkerPool`, thread-count defaults | `codecs/threading.rs` |
 
 ## Thread count
@@ -178,12 +179,38 @@ writes the same bytes as `run_serial` and reports the same first error.
 This needed `Send` on `Decoder`, `Encoder`, `Muxer` and `Io`. (`MemoryIo`
 moved from `Rc<RefCell>` to `Arc<Mutex>`.)
 
-One effect of frame threading: in outputs with several streams, the
-*interleaving* of video and audio packets can shift by the decoder delay
-between `-threads` values. Every stream's packets are identical, but RMP's
-muxers write in arrival order. FFmpeg's `av_interleaved_write_frame` sorts
-by DTS. An interleaving muxer queue would make files byte-identical across
-thread counts.
+### Interleaving queue
+
+Frame threading delays video by `threads - 1` packets, and encoders with
+a lookahead hold pictures back. So, in outputs with several streams, the
+order in which video and audio packets reach the muxer depends on the
+thread count. `Output` therefore runs every packet through an
+`Interleaver` (`container/interleave.rs`) before its muxer sees it. This is
+FFmpeg's `av_interleaved_write_frame` / `ff_interleave_packet_per_dts`:
+
+* Packets queue per stream. A packet is written once every stream has
+  one queued. The earliest head goes first, compared exactly across time
+  bases (`av_compare_ts`), and ties go to the stream added first.
+* The sort key is the DTS, else the PTS (the H.264 encoder leaves the DTS
+  to the muxer when it reorders), else the stream's previous key. A
+  stream's keys never decrease, and a stream's own packet order never
+  changes.
+* A stream with nothing queued holds the others back for at most 10 s of
+  media time (FFmpeg's `max_interleave_delta`). That bounds memory for
+  sparse subtitle streams and for streams that end early. Data streams
+  (`StreamKind::Other`) never hold others back. `finish` writes out what
+  is left in the same order.
+
+The written order is a merge of the per-stream sequences. It doesn't
+depend on how the streams arrived relative to each other. The delta rule
+is the exception, but it fires only when one stream lags by more than
+10 s of media time, far beyond any codec delay. Transcodes are therefore
+**byte-identical across `-threads` values**.
+`output_is_byte_identical_across_thread_counts` checks this for MKV, MP4
+and MPEG-TS outputs (H.264 + AAC/FLAC, re-encoded and copied) at 1, 2, 3
+and 8 codec threads, with and without the pipeline. Without the queue,
+that test fails. `Output::set_interleaved(false)` writes packets as they
+arrive (`av_write_frame`).
 
 ## Efficiency vs FFmpeg
 

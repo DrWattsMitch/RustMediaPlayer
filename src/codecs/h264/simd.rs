@@ -5,6 +5,7 @@
 //! compare against. FFmpeg: `h264_qpel_8bit.asm`, `h264_chromamc.asm`,
 //! `h264_deblock.asm`, `h264_idct.asm`.
 
+use super::mb::MbInfo;
 use super::recon::{Dst, Src, Weighting, fetch};
 use crate::multiversion;
 use crate::simd::{I16x8, I32x4, U8x16, transpose4x4, transpose8x8};
@@ -575,6 +576,113 @@ multiversion! {
 	}
 }
 
+/// One direction of a macroblock's 4x4 grid, as vectors along its edges:
+/// line `k` is row `k` (horizontal edges) or column `k` (vertical edges),
+/// four blocks each.
+struct BsLines {
+	/// Motion vectors per list, `(x, y)` per block (8 lanes).
+	mv: [[I16x8; 4]; 2],
+	/// Reference picture keys per list (0 = list unused).
+	refs: [[I32x4; 4]; 2],
+	/// All ones where the block has coefficients (bS 2).
+	coded: [I32x4; 4],
+}
+
+impl BsLines {
+	#[inline(always)]
+	fn new(m: &MbInfo, vertical: bool) -> Self {
+		let coded = super::deblock::coded_blocks(m);
+		let mv = std::array::from_fn(|l| {
+			let flat = m.mv[l].as_flattened();
+			let r: [I16x8; 4] = std::array::from_fn(|k| I16x8::load(&flat[k * 8..]));
+			if !vertical {
+				return r;
+			}
+			// 4x4 transpose of (x, y) pairs.
+			let (t0, t1) = (r[0].zip_lo32(r[1]), r[2].zip_lo32(r[3]));
+			let (t2, t3) = (r[0].zip_hi32(r[1]), r[2].zip_hi32(r[3]));
+			[t0.zip_lo64(t1), t0.zip_hi64(t1), t2.zip_lo64(t3), t2.zip_hi64(t3)]
+		});
+		// Block i of line k: raster (row, col) = (k, i) or (i, k).
+		let at = |k: usize, i: usize| if vertical { i * 4 + k } else { k * 4 + i };
+		let refs = std::array::from_fn(|l| {
+			std::array::from_fn(|k| {
+				I32x4::from_array(std::array::from_fn(|i| {
+					let b = at(k, i);
+					m.ref_id[l][(b / 8) * 2 + (b % 4) / 2] as i32
+				}))
+			})
+		});
+		let coded = std::array::from_fn(|k| {
+			I32x4::from_array(std::array::from_fn(|i| -i32::from(coded[at(k, i)])))
+		});
+		Self { mv, refs, coded }
+	}
+}
+
+/// All ones in each block (32-bit lane) whose motion vectors differ by at
+/// least the limits in `thr` (`limit - 1` per x / y lane).
+#[inline(always)]
+fn mv_far(a: I16x8, b: I16x8, thr: I16x8) -> I32x4 {
+	// madd sums each block's two lane masks: 0, -1 or -2.
+	a.sub(b).abs().gt(thr).madd(I16x8::splat(1)).lt(I32x4::splat(0))
+}
+
+/// bS of one edge between inter blocks of equally field/frame-coded
+/// macroblocks: line `pk` of `p` against line `qk` of `q`.
+///
+/// The motion test is FFmpeg's `check_mv` pairing, which covers every case
+/// of 8.7.2.1: the blocks match when their (ref, mv) pairs match straight
+/// (list 0 with list 0, 1 with 1) or crossed. An unused list has key 0,
+/// so a different number of motion vectors never matches, and its motion
+/// vector is ignored.
+#[inline(always)]
+fn edge_bs(p: &BsLines, pk: usize, q: &BsLines, qk: usize, thr: I16x8) -> [u8; 4] {
+	let zero = I32x4::splat(0);
+	let ones = I32x4::splat(-1);
+	let ne = |a: I32x4, b: I32x4| a.eq(b).select(zero, ones);
+	let (pr0, pr1) = (p.refs[0][pk], p.refs[1][pk]);
+	let (qr0, qr1) = (q.refs[0][qk], q.refs[1][qk]);
+	let (pm0, pm1) = (p.mv[0][pk], p.mv[1][pk]);
+	let (qm0, qm1) = (q.mv[0][qk], q.mv[1][qk]);
+	let (used0, used1) = (ne(pr0, zero), ne(pr1, zero));
+	let straight = ne(pr0, qr0)
+		.or(ne(pr1, qr1))
+		.or(mv_far(pm0, qm0, thr).and(used0))
+		.or(mv_far(pm1, qm1, thr).and(used1));
+	let crossed = ne(pr0, qr1)
+		.or(ne(pr1, qr0))
+		.or(mv_far(pm0, qm1, thr).and(used0))
+		.or(mv_far(pm1, qm0, thr).and(used1));
+	let motion = straight.and(crossed).and(I32x4::splat(1));
+	let bs = p.coded[pk].or(q.coded[qk]).select(I32x4::splat(2), motion).to_array();
+	bs.map(|v| v as u8)
+}
+
+/// Luma boundary strengths of the four edges of inter macroblock `q` in one
+/// direction (`[edge][block]`, edge 0 against `neighbour`; FFmpeg
+/// `h264_loopfilter_strength`). Edge 0 is left 0 without a neighbour and
+/// falls back to the scalar rules when the neighbour is intra or differs
+/// in field/frame coding.
+pub fn edge_strengths(q: &MbInfo, neighbour: Option<&MbInfo>, vertical: bool) -> [[u8; 4]; 4] {
+	debug_assert!(!q.is_intra());
+	let ylim: i16 = if q.field { 2 } else { 4 };
+	let thr = I16x8::from_array([3, ylim - 1, 3, ylim - 1, 3, ylim - 1, 3, ylim - 1]);
+	let ql = BsLines::new(q, vertical);
+	let mut out = [[0u8; 4]; 4];
+	for (e, bs) in out.iter_mut().enumerate().skip(1) {
+		*bs = edge_bs(&ql, e - 1, &ql, e, thr);
+	}
+	if let Some(p) = neighbour {
+		out[0] = if p.is_intra() || p.field != q.field {
+			super::deblock::edge_strengths_scalar(q, Some(p), vertical, 0..1)[0]
+		} else {
+			edge_bs(&BsLines::new(p, vertical), 3, &ql, 0, thr)
+		};
+	}
+	out
+}
+
 #[cfg(test)]
 mod tests {
 	use super::super::consts::{ALPHA, BETA, TC0};
@@ -773,4 +881,73 @@ mod tests {
 			assert_eq!(p1.data, p2.data, "idct8 {c8:?}");
 		}
 	}
+
+	fn random_mb(rng: &mut Rng) -> MbInfo {
+		use super::super::mb::MbKind;
+		let mut m = MbInfo { slice: 1, ..MbInfo::default() };
+		m.kind = match rng.range(0, 9) {
+			0 => MbKind::I4x4,
+			1 => MbKind::PSkip,
+			2 => MbKind::BSkip,
+			_ => MbKind::Inter,
+		};
+		m.t8x8 = rng.range(0, 2) == 0;
+		m.field = rng.range(0, 7) == 0;
+		for n in m.nnz.iter_mut() {
+			*n = u8::from(rng.range(0, 5) == 0) * rng.range(1, 16) as u8;
+		}
+		// A few pictures, so refs often match; both lists used, or one.
+		for b8 in 0..4 {
+			let (r0, r1) = match rng.range(0, 3) {
+				0 => (rng.range(1, 3), 0),
+				1 => (0, rng.range(1, 3)),
+				_ => (rng.range(1, 3), rng.range(1, 3)),
+			};
+			m.ref_id[0][b8] = r0 as u32;
+			m.ref_id[1][b8] = r1 as u32;
+		}
+		// Vectors near the thresholds, in clusters (so many edges compare
+		// equal); unused lists keep whatever is there.
+		let base: [[i16; 2]; 2] = std::array::from_fn(|_| [rng.range(-40, 40) as i16, rng.range(-40, 40) as i16]);
+		for l in 0..2 {
+			for b in 0..16 {
+				let d = if rng.range(0, 2) == 0 { 0 } else { 6 };
+				m.mv[l][b] = [
+					base[l][0] + rng.range(-d, d) as i16,
+					base[l][1] + rng.range(-d, d) as i16,
+				];
+			}
+		}
+		if rng.range(0, 20) == 0 {
+			// Extreme vectors: the |difference| must not wrap.
+			m.mv[0][rng.range(0, 15) as usize] = [-8192, 8191];
+		}
+		m
+	}
+
+	#[test]
+	fn edge_strengths_match_scalar() {
+		let mut rng = Rng(0xB5);
+		let mut seen = [0usize; 5];
+		for _ in 0..200_000 {
+			let q = random_mb(&mut rng);
+			if q.is_intra() {
+				continue;
+			}
+			let p = random_mb(&mut rng);
+			for vertical in [false, true] {
+				for nb in [None, Some(&p)] {
+					let want = super::super::deblock::edge_strengths_scalar(&q, nb, vertical, 0..4);
+					let got = edge_strengths(&q, nb, vertical);
+					assert_eq!(got, want, "vertical {vertical}, neighbour {}\nq {q:?}\np {p:?}", nb.is_some());
+					for bs in want.as_flattened() {
+						seen[usize::from(*bs)] += 1;
+					}
+				}
+			}
+		}
+		// Every strength occurred, plenty of 0s and 1s from motion.
+		assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
+	}
+
 }

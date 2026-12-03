@@ -54,7 +54,10 @@ out.append("")
 lps = grab(common, 'g_kuiCabacRangeLps')
 assert len(lps) == 256
 out.append("/// `rangeTabLPS[pStateIdx][qCodIRangeIdx]` (Table 9-44).")
-out.append("pub static RANGE_LPS: [[u8; 4]; 64] = [")
+out.append("pub static RANGE_LPS: [[u8; 4]; 64] = RANGE_LPS_TABLE;")
+out.append("")
+out.append("/// [`RANGE_LPS`] as a constant, for tables built at compile time.")
+out.append("pub const RANGE_LPS_TABLE: [[u8; 4]; 64] = [")
 for i in range(64):
     out.append("\t[%s]," % ", ".join(str(x) for x in lps[i * 4:i * 4 + 4]))
 out.append("];")
@@ -63,7 +66,10 @@ out.append("")
 trans = grab(common, 'g_kuiStateTransTable')
 assert len(trans) == 128
 out.append("/// `transIdxLPS` and `transIdxMPS` per state (Table 9-45).")
-out.append("pub static TRANS_IDX: [(u8, u8); 64] = [")
+out.append("pub static TRANS_IDX: [(u8, u8); 64] = TRANS_IDX_TABLE;")
+out.append("")
+out.append("/// [`TRANS_IDX`] as a constant, for tables built at compile time.")
+out.append("pub const TRANS_IDX_TABLE: [(u8, u8); 64] = [")
 for i in range(0, 64, 8):
     out.append("\t" + " ".join("(%d, %d)," % (trans[2 * j], trans[2 * j + 1]) for j in range(i, i + 8)))
 out.append("];")

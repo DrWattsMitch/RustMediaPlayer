@@ -3,7 +3,7 @@
 //! prediction with weighting (§8.4.2). FFmpeg: `h264_mvpred.h`,
 //! `h264_direct.c`, `h264_mb.c` (`mc_part`).
 
-use super::decode::SliceDecoder;
+use super::decode::{McBuf, SliceDecoder};
 use super::dpb::{MbMotion, RefPic};
 use super::mb::{BadMb, MbInfo, MbKind, MbResult, MbType, Pred, Shape, blk_index};
 use super::recon::{self, Pixel, Plane, Weighting};
@@ -433,6 +433,24 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 
 	/// Predicts one rectangle (4x4 units) from its motion into the frame.
 	fn mc_rect(&mut self, cur: &MbInfo, x4: usize, y4: usize, w4: usize, h4: usize) -> MbResult<()> {
+		let mut buf = self.mc_buf.take().unwrap_or_default();
+		let done = self.mc_rect_into(&mut buf, cur, x4, y4, w4, h4);
+		self.mc_buf = Some(buf);
+		done
+	}
+
+	/// [`Self::mc_rect`] with the prediction scratch `buf`, which holds
+	/// whatever the previous block left: each list's prediction is written
+	/// in full (`bw x bh`, `cbw x cbh`) before it is read.
+	fn mc_rect_into(
+		&mut self,
+		buf: &mut McBuf<T>,
+		cur: &MbInfo,
+		x4: usize,
+		y4: usize,
+		w4: usize,
+		h4: usize,
+	) -> MbResult<()> {
 		let idx = y4 * 4 + x4;
 		let b8 = b8_of(idx);
 		let refs = [cur.ref_idx[0][b8], cur.ref_idx[1][b8]];
@@ -445,8 +463,7 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 		let (cbw, cbh) = (bw / 2, if c422 { bh } else { bh / 2 });
 		let (cpx, cpy) = (px / 2, if c422 { py } else { py / 2 });
 		let max = self.max;
-		let mut luma = [[T::default(); 256]; 2];
-		let mut chroma = [[[T::default(); 128]; 2]; 2];
+		let McBuf { luma, chroma } = buf;
 		for list in 0..2 {
 			if refs[list] < 0 {
 				continue;
@@ -474,7 +491,7 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 			} else {
 				(cpy as i32 + (mcy >> 3), mcy & 7)
 			};
-			let (l, c) = (&mut luma[list], &mut chroma);
+			let (l, c) = (&mut luma[list], &mut *chroma);
 			let mut predict = |y: &Plane<T>, cb: &Plane<T>, cr: &Plane<T>, c: &mut [[[T; 128]; 2]; 2]| {
 				recon::mc_luma(&y.src(rpar, max), lx, ly, mx & 3, my & 3, bw, bh, l);
 				let (cb, cr) = (cb.src(rpar, max), cr.src(rpar, max));

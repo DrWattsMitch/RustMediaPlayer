@@ -16,6 +16,25 @@ fn has_coeffs(m: &MbInfo, idx: usize) -> bool {
 	}
 }
 
+/// [`has_coeffs`] for all 16 luma 4x4 blocks (raster order).
+pub(super) fn coded_blocks(m: &MbInfo) -> [bool; 16] {
+	let mut out = [false; 16];
+	if m.t8x8 {
+		for b8 in 0..4 {
+			let base = (b8 / 2) * 8 + (b8 % 2) * 2;
+			let any = [0, 1, 4, 5].iter().any(|&o| m.nnz[base + o] != 0);
+			for o in [0, 1, 4, 5] {
+				out[base + o] = any;
+			}
+		}
+	} else {
+		for (o, &n) in out.iter_mut().zip(&m.nnz[..16]) {
+			*o = n != 0;
+		}
+	}
+	out
+}
+
 #[inline]
 fn b8_of(idx: usize) -> usize {
 	(idx / 8) * 2 + (idx % 4) / 2
@@ -89,6 +108,51 @@ fn boundary_strength(
 		return 1;
 	}
 	bs_motion(p, pi, q, qi, if q.field { 2 } else { 4 })
+}
+
+/// Luma bS of the four edges of `q` in one direction, `[edge][block]`
+/// (edge 0 against `neighbour`, left 0 without one).
+fn edge_strengths(q: &MbInfo, neighbour: Option<&MbInfo>, vertical: bool) -> [[u8; 4]; 4] {
+	if q.is_intra() {
+		// No motion to compare: 3 inside, 3 or 4 on the macroblock edge.
+		let mut out = [[3u8; 4]; 4];
+		match neighbour {
+			Some(p) => out[0] = [boundary_strength(p, 0, q, 0, true, vertical); 4],
+			None => out[0] = [0; 4],
+		}
+		return out;
+	}
+	if crate::simd::enabled() {
+		return super::simd::edge_strengths(q, neighbour, vertical);
+	}
+	edge_strengths_scalar(q, neighbour, vertical, 0..4)
+}
+
+/// Scalar [`edge_strengths`] for `edges`: the fallback and the reference
+/// for [`super::simd::edge_strengths`].
+pub(super) fn edge_strengths_scalar(
+	q: &MbInfo,
+	neighbour: Option<&MbInfo>,
+	vertical: bool,
+	edges: std::ops::Range<usize>,
+) -> [[u8; 4]; 4] {
+	let mut out = [[0u8; 4]; 4];
+	for e in edges {
+		let p = match (e, neighbour) {
+			(0, None) => continue,
+			(0, Some(n)) => n,
+			_ => q,
+		};
+		for (i, s) in out[e].iter_mut().enumerate() {
+			let (qi, pi) = if vertical {
+				(i * 4 + e, i * 4 + (e + 3) % 4)
+			} else {
+				(e * 4 + i, ((e + 3) % 4) * 4 + i)
+			};
+			*s = boundary_strength(p, pi, q, qi, e == 0, vertical);
+		}
+	}
+	out
 }
 
 /// Filters one line of samples across an edge. `at(k)` addresses sample
@@ -428,36 +492,23 @@ fn deblock_dir<T: Pixel>(
 	let (px, py, cx, cy) = (planes.px, planes.py, planes.cx, planes.cy);
 	let c422 = planes.c422;
 	let ch = if c422 { 16 } else { 8 };
-	let mut luma_bs = [[0u8; 4]; 4];
-	for e in 0..4 {
+	let luma_bs = edge_strengths(q, neighbour, vertical);
+	for (e, bs) in luma_bs.iter().enumerate() {
 		let p = match (e, neighbour) {
 			(0, None) => continue,
 			(0, Some(n)) => n,
 			_ => q,
 		};
-		// Luma edges inside an 8x8 transform are not filtered; 4:2:2
+		// Luma edges inside an 8x8 transform are not filtered (4:2:2
 		// chroma still filters its horizontal edges at rows 4 and 12
-		// with those strengths.
+		// with those strengths, below).
 		let luma_edge = e == 0 || !q.t8x8 || e == 2;
-		if !luma_edge && (vertical || !c422) {
-			continue;
-		}
-		let mut bs = [0u8; 4];
-		for (i, s) in bs.iter_mut().enumerate() {
-			let (qi, pi) = if vertical {
-				(i * 4 + e, i * 4 + (e + 3) % 4)
-			} else {
-				(e * 4 + i, ((e + 3) % 4) * 4 + i)
-			};
-			*s = boundary_strength(p, pi, q, qi, e == 0, vertical);
-		}
-		luma_bs[e] = bs;
 		if !luma_edge || bs.iter().all(|&s| s == 0) {
 			continue;
 		}
 		let qp = (i32::from(p.qp) + i32::from(q.qp) + 1) >> 1;
 		let (x, y) = if vertical { (px + e * 4, py) } else { (px, py + e * 4) };
-		filter_edge(&mut planes.y, x, y, 16, vertical, &bs, qp, params.alpha, params.beta, false);
+		filter_edge(&mut planes.y, x, y, 16, vertical, bs, qp, params.alpha, params.beta, false);
 	}
 	// Chroma edges: every other luma edge across 8 chroma samples, and
 	// for 4:2:2 every horizontal luma edge (16 chroma rows).

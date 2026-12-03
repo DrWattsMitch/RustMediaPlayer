@@ -155,6 +155,23 @@ pub struct SliceDecoder<'a, T: Pixel = u8> {
 	/// Top and bottom field order counts of the current frame (its own
 	/// count twice for a field).
 	pub field_poc: [i32; 2],
+	/// Prediction scratch for [`Self::mc_rect`], allocated once per slice:
+	/// `mc_rect` only reads back what it wrote, so the buffers are never
+	/// cleared (FFmpeg's `mc_scratch` / `obmc_scratch`).
+	pub mc_buf: Option<Box<McBuf<T>>>,
+}
+
+/// Per-list luma and per-component, per-list chroma predictions of one
+/// motion-compensated block (at most 16x16 and 8x16).
+pub struct McBuf<T> {
+	pub luma: [[T; 256]; 2],
+	pub chroma: [[[T; 128]; 2]; 2],
+}
+
+impl<T: Pixel> Default for McBuf<T> {
+	fn default() -> Self {
+		Self { luma: [[T::default(); 256]; 2], chroma: [[[T::default(); 128]; 2]; 2] }
+	}
 }
 
 impl<'a, T: Pixel> SliceDecoder<'a, T> {
@@ -223,6 +240,7 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 				Box::new([[derive(0, 0), derive(0, 1)], [derive(1, 0), derive(1, 1)]])
 			}),
 			field_poc: [cur_poc; 2],
+			mc_buf: Some(Box::default()),
 		}
 	}
 

@@ -203,7 +203,54 @@ The AVX2 recompile is worth about 3-12% on H.264 depending on the run
 VP9 yet. Real 256-bit kernels (16- and 32-wide VP9 MC and loop filter
 rows) are where it would pay.
 
-### What's left in the profiles
+### H.264 entropy, bS and MC overhead (follow-up)
+
+Three items from the profile below, all bit-exact (fixtures, and the
+720p clips at `scalar` and `avx2` against FFmpeg):
+
+- **CABAC engine** (`h264/cabac.rs`): now FFmpeg's `CABAC_BITS == 16`
+  design. `codIOffset` is kept scaled by 2^17 with up to 16 pre-loaded
+  bits and a sentinel bit below it, so bins only touch the bitstream once
+  per two bytes. One table load (`LPS_RANGE[(range & 0xC0) << 1 | state]`)
+  covers the range quantisation and the context. The MPS/LPS choice is a
+  mask, the next state comes from FFmpeg's `mlps_state` layout (indexed by
+  `state ^ mask`), and renormalisation is one shift by `lzcnt(range) - 23`.
+  Tables are built at compile time. The bit position (for I_PCM and
+  `overrun`) is recovered from the sentinel. Tested by a round trip of
+  random bins, I_PCM resumes included, through the encoder's
+  `CabacWriter`.
+- **Boundary strength** (`h264/simd.rs::edge_strengths`): the four edges
+  of a macroblock in one direction at once, four blocks per vector
+  (FFmpeg `h264_loopfilter_strength`). Columns come from a 4x4 transpose
+  of the `(x, y)` pairs. The motion test is FFmpeg's `check_mv` pairing
+  (straight or crossed (ref, mv) match), which covers every case of
+  8.7.2.1 without branches. Intra macroblocks and frame/field-mixed edges
+  keep the scalar rules. A differential test compares 800k random edge
+  sets with the scalar code.
+- **`mc_rect`**: the two-list luma and chroma prediction buffers (1 KiB,
+  2 KiB at high bit depth) are a per-slice scratch (`McBuf`) instead of
+  zero-filled arrays on every call.
+
+Instructions for 1 s of the 720p clip: 3.32 G -> 2.97 G (-10.5%). Best
+single-thread wall time (2-vCPU box, noisy): 2.29 -> 2.07-2.17 s against
+FFmpeg's 0.79-0.83 s, and 1.72 -> 1.46-1.64 s against 0.50 s on a
+`testsrc2` clip. These three items were about 20% of the profile, so they
+don't close the gap on their own. What remains:
+
+- **MC**: `mc_luma`/`mc_chroma`/`store_prediction` and their slice bounds
+  checks are about 30% of instructions. FFmpeg writes the prediction
+  straight into the frame for single-list blocks (`put_` vs `avg_`
+  pixels), where RMP always goes through the scratch and a store pass.
+- **Direct prediction** (`predict_direct`, about 10%) and neighbour
+  lookups (`mv_nb_row`, `nb_mb`) recompute per block what FFmpeg keeps
+  in `mv_cache`/`ref_cache`.
+- **CABAC residual parsing**: the per-coefficient context selection in
+  `Cabac::residual` (FFmpeg specialises `decode_cabac_residual` per
+  category with `significant_coeff_ctx_base` pointers).
+- The deblocking filter itself (`filter_edge`) and the per-frame clear in
+  `VecPool::take_filled`.
+
+### What's left in the profiles (before the follow-up above)
 
 - **H.264:** CABAC decoding and macroblock parsing (about 15%), the scalar
   deblocking boundary-strength computation (about 10%), and per-call

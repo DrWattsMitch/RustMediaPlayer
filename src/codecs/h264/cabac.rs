@@ -1,12 +1,14 @@
 //! CABAC arithmetic decoding engine and residual decoding (ISO/IEC 14496-10
 //! §9.3; FFmpeg `cabac.c`, `h264_cabac.c`).
 //!
-//! The engine is the bit-exact form of §9.3.3.2: a 9-bit `codIRange`
-//! and `codIOffset`, renormalised one bit at a time (several bits per
-//! read). Context states are stored as `pStateIdx << 1 | valMPS`.
+//! The engine is FFmpeg's `CABAC_BITS == 16` design (`cabac_functions.h`):
+//! `codIOffset` is kept scaled by 2^17 with up to 16 pre-loaded stream bits
+//! below it, renormalisation is a single variable shift, and the MPS/LPS
+//! choice is a mask rather than a branch. It is bit-exact with §9.3.3.2.
+//! Context states are stored as `pStateIdx << 1 | valMPS`.
 
 use super::slice::SliceType;
-use super::tables::{CABAC_INIT, RANGE_LPS, TRANS_IDX};
+use super::tables::{CABAC_INIT, RANGE_LPS_TABLE, TRANS_IDX_TABLE};
 use crate::codecs::bitstream::BitReader;
 
 pub const NUM_CTX: usize = 460;
@@ -65,10 +67,60 @@ const CBF_OFFSET: [usize; 5] = [0, 4, 8, 12, 16];
 const SIG_OFFSET: [usize; 5] = [0, 15, 29, 44, 47];
 const ABS_OFFSET: [usize; 5] = [0, 10, 20, 30, 39];
 
+/// `low` holds the 9-bit `codIOffset` at bits 17..=25 (as FFmpeg's
+/// `CABAC_BITS == 16` engine does), followed by not-yet-consumed stream
+/// bits and a single sentinel `1` bit marking where they end. Bytes are
+/// loaded two at a time when the sentinel leaves the low 16 bits, so most
+/// bins never touch the bitstream.
+const CABAC_BITS: u32 = 16;
+const CABAC_MASK: u32 = (1 << CABAC_BITS) - 1;
+
+/// `rangeTabLPS` indexed by `(codIRange & 0xC0) << 1 | state`, with
+/// `state = pStateIdx << 1 | valMPS`: one load per bin covers both the
+/// range quantisation and the context (FFmpeg `ff_h264_lps_range`).
+static LPS_RANGE: [u8; 512] = {
+	let mut t = [0u8; 512];
+	let mut s = 0;
+	while s < 64 {
+		let mut q = 0;
+		while q < 4 {
+			let v = RANGE_LPS_TABLE[s][q];
+			t[q * 128 + 2 * s] = v;
+			t[q * 128 + 2 * s + 1] = v;
+			q += 1;
+		}
+		s += 1;
+	}
+	t
+};
+
+/// Next context state after a bin (FFmpeg `ff_h264_mlps_state`):
+/// `MLPS_STATE[128 + state]` after an MPS and `MLPS_STATE[127 - state]`
+/// (`128 + !state` in 8 bits) after an LPS, so the decoder picks the row
+/// with an XOR instead of a branch. Bit 0 of the index is the decoded bin.
+static MLPS_STATE: [u8; 256] = {
+	let mut t = [0u8; 256];
+	let mut s = 0;
+	while s < 64 {
+		let (lps, mps) = TRANS_IDX_TABLE[s];
+		t[128 + 2 * s] = 2 * mps;
+		t[128 + 2 * s + 1] = 2 * mps + 1;
+		// pStateIdx 0 swaps valMPS on an LPS.
+		let (lps0, lps1) = if s == 0 { (1, 0) } else { (2 * lps, 2 * lps + 1) };
+		t[127 - 2 * s] = lps0;
+		t[127 - 2 * s - 1] = lps1;
+		s += 1;
+	}
+	t
+};
+
 pub struct Cabac<'a> {
-	bs: BitReader<'a>,
+	data: &'a [u8],
+	/// Next byte to load into `low`.
+	pos: usize,
+	low: u32,
+	/// `codIRange`, 9 bits (256..=510 between bins).
 	range: u32,
-	offset: u32,
 	states: [u8; NUM_CTX],
 	/// The current macroblock is field-coded (field picture or MBAFF field
 	/// macroblock): coefficients use the field significance contexts.
@@ -85,9 +137,6 @@ impl<'a> Cabac<'a> {
 		init_idc: usize,
 		qp: i32,
 	) -> Self {
-		let mut bs = BitReader::new(data);
-		bs.skip(bit_pos);
-		bs.align();
 		let column = if slice_type == SliceType::I { 0 } else { init_idc + 1 };
 		let qp = qp.clamp(0, 51);
 		let mut states = [0u8; NUM_CTX];
@@ -96,85 +145,128 @@ impl<'a> Cabac<'a> {
 			let pre = (((i32::from(m) * qp) >> 4) + i32::from(n)).clamp(1, 126);
 			*state = if pre <= 63 { ((63 - pre) << 1) as u8 } else { (((pre - 64) << 1) | 1) as u8 };
 		}
-		let offset = bs.bits(9);
-		Self { bs, range: 510, offset, states, field: false }
+		let mut c = Self { data, pos: 0, low: 0, range: 510, states, field: false };
+		c.init_engine(bit_pos.div_ceil(8));
+		c
+	}
+
+	#[inline(always)]
+	fn byte(&self, at: usize) -> u32 {
+		self.data.get(at).copied().map_or(0, u32::from)
+	}
+
+	/// The next two stream bytes as `b0 << 9 | b1 << 1` (zeros past the end).
+	#[inline(always)]
+	fn next_pair(&self) -> u32 {
+		match self.data.get(self.pos..self.pos.wrapping_add(2)) {
+			Some(&[a, b]) => (u32::from(a) << 9) | (u32::from(b) << 1),
+			_ => (self.byte(self.pos) << 9) | (self.byte(self.pos.wrapping_add(1)) << 1),
+		}
+	}
+
+	/// 9.3.1.2 at byte `start`: nine bits of `codIOffset` and 15 pending.
+	fn init_engine(&mut self, start: usize) {
+		self.pos = start;
+		self.low = (self.byte(start) << 18)
+			| (self.byte(start.saturating_add(1)) << 10)
+			| (self.byte(start.saturating_add(2)) << 2)
+			| 2;
+		self.pos = start.saturating_add(3);
+		self.range = 510;
+	}
+
+	/// Bits of slice data consumed so far (9.3.3.2.2's bit pointer): bytes
+	/// loaded, less the pending bits above the sentinel.
+	#[inline]
+	fn bit_pos(&self) -> usize {
+		(self.pos * 8 + self.low.trailing_zeros() as usize).saturating_sub(CABAC_BITS as usize)
 	}
 
 	/// `true` once the engine has read past the end of the slice data.
 	pub fn overrun(&self) -> bool {
-		self.bs.overrun()
+		self.bit_pos() > self.data.len() * 8
 	}
 
-	#[inline]
-	fn renorm(&mut self) {
-		if self.range < 256 {
-			let shift = self.range.leading_zeros() - 23;
-			self.range <<= shift;
-			self.offset = (self.offset << shift) | self.bs.bits(shift);
-		}
+	/// Loads two bytes below the sentinel, wherever it is (FFmpeg
+	/// `refill2`). Called when the low 16 bits of `low` are empty, i.e. the
+	/// sentinel sits at bit 16 + i.
+	#[inline(always)]
+	fn refill(&mut self) {
+		let i = self.low.trailing_zeros().wrapping_sub(CABAC_BITS);
+		let fill = self.next_pair().wrapping_sub(CABAC_MASK);
+		self.low = self.low.wrapping_add(fill.wrapping_shl(i));
+		self.pos = self.pos.wrapping_add(2);
 	}
 
-	/// DecodeDecision (9.3.3.2.1).
-	#[inline]
+	/// DecodeDecision (9.3.3.2.1), branch-free apart from the refill (once
+	/// per 16 bits): the LPS/MPS choice is a mask, renormalisation is one
+	/// shift by `lzcnt(range) - 23` (FFmpeg `get_cabac_inline`).
+	#[inline(always)]
 	pub fn decision(&mut self, ctx_idx: usize) -> bool {
-		let Some(&s) = self.states.get(ctx_idx) else {
+		let Some(slot) = self.states.get_mut(ctx_idx) else {
 			return false;
 		};
-		let state = usize::from(s >> 1);
-		let mut mps = s & 1;
-		let lps = u32::from(RANGE_LPS[state][((self.range >> 6) & 3) as usize]);
-		self.range -= lps;
-		let bin;
-		let next;
-		if self.offset >= self.range {
-			bin = mps ^ 1;
-			self.offset -= self.range;
-			self.range = lps;
-			if state == 0 {
-				mps ^= 1;
-			}
-			next = TRANS_IDX[state].0;
-		} else {
-			bin = mps;
-			next = TRANS_IDX[state].1;
+		let s = u32::from(*slot);
+		let lps = u32::from(LPS_RANGE[(((self.range & 0xC0) << 1) | (s & 0x7F)) as usize]);
+		let range = self.range - lps;
+		let scaled = range << (CABAC_BITS + 1);
+		// All ones when codIOffset >= codIRange (LPS). `low` never equals
+		// `scaled`: the sentinel keeps a bit set below bit 17.
+		let mask = ((scaled.wrapping_sub(self.low) as i32) >> 31) as u32;
+		self.low -= scaled & mask;
+		let range = range.wrapping_add(lps.wrapping_sub(range) & mask);
+		let idx = (s ^ mask).wrapping_add(128) & 0xFF;
+		*slot = MLPS_STATE[idx as usize];
+		let shift = range.leading_zeros() - 23;
+		self.range = range << shift;
+		self.low <<= shift;
+		if self.low & CABAC_MASK == 0 {
+			self.refill();
 		}
-		self.states[ctx_idx] = (next << 1) | mps;
-		self.renorm();
-		bin != 0
+		idx & 1 != 0
 	}
 
 	/// DecodeBypass (9.3.3.2.3).
-	#[inline]
+	#[inline(always)]
 	pub fn bypass(&mut self) -> bool {
-		self.offset = (self.offset << 1) | self.bs.bits(1);
-		if self.offset >= self.range {
-			self.offset -= self.range;
-			true
-		} else {
-			false
+		self.low <<= 1;
+		if self.low & CABAC_MASK == 0 {
+			self.refill();
 		}
+		let scaled = self.range << (CABAC_BITS + 1);
+		let mask = ((scaled.wrapping_sub(self.low) as i32) >> 31) as u32;
+		self.low -= scaled & mask;
+		mask != 0
 	}
 
 	/// DecodeTerminate (9.3.3.2.2).
 	pub fn terminate(&mut self) -> bool {
 		self.range -= 2;
-		if self.offset >= self.range {
+		if self.low > self.range << (CABAC_BITS + 1) {
 			true
 		} else {
-			self.renorm();
+			let shift = u32::from(self.range < 256);
+			self.range <<= shift;
+			self.low <<= shift;
+			if self.low & CABAC_MASK == 0 {
+				self.refill();
+			}
 			false
 		}
 	}
 
-	/// Bit position of the underlying reader (for I_PCM samples).
-	pub fn reader(&mut self) -> &mut BitReader<'a> {
-		&mut self.bs
+	/// A reader at the engine's bit position, for I_PCM samples (which
+	/// follow a terminate bin, 7.3.5).
+	pub fn pcm_reader(&self) -> BitReader<'a> {
+		let mut bs = BitReader::new(self.data);
+		bs.skip(self.bit_pos());
+		bs
 	}
 
-	/// Re-initialises the decoding engine after I_PCM samples (9.3.1.2).
-	pub fn restart(&mut self) {
-		self.range = 510;
-		self.offset = self.bs.bits(9);
+	/// Re-initialises the decoding engine after I_PCM samples (9.3.1.2),
+	/// at the (byte-aligned) bit position `bit_pos`.
+	pub fn restart(&mut self, bit_pos: usize) {
+		self.init_engine(bit_pos.div_ceil(8));
 	}
 
 	/// k-th order Exp-Golomb bypass suffix (UEGk, 9.3.2.3).
@@ -315,9 +407,118 @@ impl<'a> Cabac<'a> {
 mod tests {
 	use super::*;
 
+	use crate::codecs::bitstream::BitWriter;
+	use crate::codecs::h264::encoder::cabac::{Bins, CabacWriter, init_states};
+
 	#[test]
 	fn contexts_initialise_in_range() {
 		let c = Cabac::new(&[0xFF; 8], 0, SliceType::P, 1, 26);
 		assert!(c.states.iter().all(|&s| (s >> 1) <= 62));
+	}
+
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Op {
+		Decision(usize, bool),
+		Bypass(bool),
+		Terminate(bool),
+		/// I_PCM: a terminate bin of 1, then raw bytes.
+		Pcm(u8),
+	}
+
+	/// Random bins: skewed decisions on a few contexts (so states climb to
+	/// high pStateIdx and LPS ranges get small), bypass runs, terminate 0s
+	/// and the odd I_PCM block.
+	fn random_ops(seed: u64, n: usize) -> Vec<Op> {
+		let mut x = seed;
+		let mut next = move || {
+			x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+			(x >> 33) as u32
+		};
+		(0..n)
+			.map(|_| match next() % 100 {
+				0..=69 => {
+					let ctx = (next() % 8) as usize * 57 % NUM_CTX;
+					// Context-dependent bias: 50% up to ~99% ones.
+					let p = 50 + (ctx as u32 % 50);
+					Op::Decision(ctx, next() % 100 < p)
+				}
+				70..=94 => Op::Bypass(next() & 1 != 0),
+				95..=98 => Op::Terminate(false),
+				_ => Op::Pcm(next() as u8),
+			})
+			.collect()
+	}
+
+	fn encode(ops: &[Op], qp: i32) -> Vec<u8> {
+		let mut w = CabacWriter::new(BitWriter::new(), init_states(false, 1, qp));
+		for &op in ops {
+			match op {
+				Op::Decision(c, b) => w.decision(c, b),
+				Op::Bypass(b) => w.bypass(b),
+				Op::Terminate(b) => w.terminate(b),
+				Op::Pcm(v) => {
+					w.terminate(true);
+					let (states, mut bw) = (w.states, w.w);
+					bw.align_zero();
+					bw.put_bytes(&[v; 384]);
+					w = CabacWriter::new(bw, states);
+				}
+			}
+		}
+		w.finish()
+	}
+
+	/// Every bin the encoder of §9.3.4 writes decodes back, the engine
+	/// lands on the right byte for I_PCM samples and resumes after them,
+	/// and the slice ends without overrunning.
+	#[test]
+	fn engine_round_trips_encoder_bins() {
+		for seed in 0..40u64 {
+			let qp = (seed * 7 % 52) as i32;
+			let ops = random_ops(seed, 20_000);
+			let data = encode(&ops, qp);
+			let mut c = Cabac::new(&data, 0, SliceType::P, 1, qp);
+			for (k, &op) in ops.iter().enumerate() {
+				let got = match op {
+					Op::Decision(ctx, _) => Op::Decision(ctx, c.decision(ctx)),
+					Op::Bypass(_) => Op::Bypass(c.bypass()),
+					Op::Terminate(_) => Op::Terminate(c.terminate()),
+					Op::Pcm(_) => {
+						assert!(c.terminate(), "seed {seed} bin {k}: I_PCM terminate");
+						let mut bs = c.pcm_reader();
+						bs.align();
+						let v = bs.bits(8) as u8;
+						for _ in 1..384 {
+							assert_eq!(bs.bits(8) as u8, v, "seed {seed} bin {k}: pcm bytes");
+						}
+						c.restart(bs.pos());
+						Op::Pcm(v)
+					}
+				};
+				assert_eq!(got, op, "seed {seed} bin {k}");
+			}
+			assert!(c.terminate(), "seed {seed}: end_of_slice_flag");
+			assert!(!c.overrun(), "seed {seed}: overrun");
+		}
+	}
+
+	/// Truncated data reads as zeros and is reported, without panicking.
+	#[test]
+	fn truncated_data_overruns() {
+		let ops = random_ops(7, 5_000);
+		let data = encode(&ops, 30);
+		let cut = &data[..data.len() / 3];
+		let mut c = Cabac::new(cut, 0, SliceType::P, 1, 30);
+		// Bypass bins consume one bit each: read well past the end.
+		let bits = cut.len() * 8;
+		for _ in 0..bits - 64 {
+			c.bypass();
+		}
+		assert!(!c.overrun());
+		for _ in 0..128 {
+			c.decision(5);
+			c.bypass();
+		}
+		assert!(c.overrun());
 	}
 }

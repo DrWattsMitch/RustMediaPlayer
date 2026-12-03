@@ -6,6 +6,7 @@ pub mod dash;
 mod detect;
 pub mod flac;
 pub mod hls;
+pub mod interleave;
 pub mod mkv;
 pub mod mp3;
 pub mod mp4;

@@ -1599,6 +1599,42 @@ mod tests {
 		}
 	}
 
+	/// With several streams, the interleaving muxer queue makes the file
+	/// independent of the decoders' thread count (frame threads delay video
+	/// by `threads - 1` packets).
+	#[test]
+	fn output_is_byte_identical_across_thread_counts() {
+		let dir = tempfile::tempdir().unwrap();
+		let cases: [(&str, &str, &[&str]); 4] = [
+			("mp4/h264_bframes_aac.mp4", "mkv", &["-c:v", "h264", "-c:a", "flac"]),
+			("mp4/h264_bframes_aac.mp4", "mp4", &["-c:v", "h264", "-c:a", "aac"]),
+			("mp4/h264_bframes_aac.mp4", "ts", &["-c:v", "h264", "-c:a", "aac"]),
+			("mp4/h264_bframes_aac.mp4", "mkv", &["-c:v", "copy", "-c:a", "flac"]),
+		];
+		for (i, (input, ext, args)) in cases.iter().enumerate() {
+			let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+			let options = Options::parse(&args).unwrap();
+			let out = |codec_threads: usize, pipeline: usize| {
+				let path = dir.path().join(format!("{i}_{codec_threads}_{pipeline}.{ext}"));
+				let path = path.to_str().unwrap().to_string();
+				threading::with_default_threads(codec_threads, || {
+					transcode_with(&fixture(input), &path, &options, pipeline).unwrap()
+				});
+				std::fs::read(&path).unwrap()
+			};
+			let reference = out(1, 1);
+			assert!(!reference.is_empty());
+			for threads in [2, 3, 8] {
+				for pipeline in [1, 2] {
+					assert!(
+						out(threads, pipeline) == reference,
+						"{input} -> {ext} {args:?}: {threads} codec threads, pipeline {pipeline}"
+					);
+				}
+			}
+		}
+	}
+
 	#[test]
 	fn pipelined_transcode_reports_decode_errors() {
 		// A truncated input fails the same way with and without the pipeline.

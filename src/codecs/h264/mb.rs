@@ -857,7 +857,7 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 				}
 			}
 			Entropy::Cabac(c) => {
-				let bs = c.reader();
+				let mut bs = c.pcm_reader();
 				bs.align();
 				for s in res.pcm[..count].iter_mut() {
 					*s = bs.bits(bits) as u16;
@@ -865,7 +865,7 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 				if bs.overrun() {
 					return Err(BadMb("truncated pcm samples"));
 				}
-				c.restart();
+				c.restart(bs.pos());
 			}
 		}
 		Ok(())

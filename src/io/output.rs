@@ -1,5 +1,6 @@
 use crate::Message;
 use crate::container;
+use crate::container::interleave::Interleaver;
 use crate::core::{Hint, Metadata, Packet, Stream};
 use crate::io::File;
 use crate::message::Result;
@@ -17,6 +18,10 @@ pub struct Output {
 	/// Container options set before the muxer exists, applied when it is
 	/// created.
 	options: Vec<(String, String)>,
+	/// Puts packets in DTS order across streams before the muxer sees them
+	/// (FFmpeg's `av_interleaved_write_frame`). `None` writes them as they
+	/// come ([`Output::set_interleaved`]).
+	interleaver: Option<Interleaver>,
 }
 
 impl Output {
@@ -70,6 +75,17 @@ impl Output {
 		Err(Message::Other("muxer not ready"))
 	}
 
+	/// Writes every packet still in the interleaving queue.
+	fn drain(&mut self) -> Result<()> {
+		let (Some(queue), Some(muxer)) = (self.interleaver.as_mut(), self.muxer.as_deref_mut()) else {
+			return Ok(());
+		};
+		while let Some(p) = queue.flush() {
+			muxer.write(p)?;
+		}
+		Ok(())
+	}
+
 	fn extension(&self) -> Option<String> {
 		if let Some(format) = &self.format {
 			return Some(format.clone());
@@ -87,7 +103,20 @@ impl Output {
 			muxer: None,
 			format: None,
 			options: Vec::new(),
+			interleaver: Some(Interleaver::new()),
 		})
+	}
+
+	/// Whether packets are interleaved in DTS order across streams before
+	/// they reach the muxer (the default, like FFmpeg's
+	/// `av_interleaved_write_frame`), or written as they come (FFmpeg's
+	/// `av_write_frame`). Interleaving makes the output depend only on each
+	/// stream's packets, not on how they arrived relative to each other
+	/// (decoder and encoder delays). Set it before the first packet.
+	pub fn set_interleaved(&mut self, on: bool) {
+		if on != self.interleaver.is_some() && !self.called {
+			self.interleaver = on.then(Interleaver::new);
+		}
 	}
 
 	/// Like [`Output::create`], with the container named explicitly (an
@@ -124,12 +153,27 @@ impl Muxer for Output {
 	}
 
 	fn add(&mut self, stream: &Stream) -> Result<usize> {
-		self.muxer(Some(stream))?.add(stream)
+		let index = self.muxer(Some(stream))?.add(stream)?;
+		if let Some(queue) = self.interleaver.as_mut() {
+			queue.add_stream(stream.id, stream.kind);
+		}
+		Ok(index)
 	}
 
 	fn write(&mut self, packet: Packet) -> Result<()> {
 		self.called = true;
-		self.muxer(None)?.write(packet)
+		self.ensure_muxer(None)?;
+		let Some(muxer) = self.muxer.as_deref_mut() else {
+			return Err(Message::Other("muxer not ready"));
+		};
+		let Some(queue) = self.interleaver.as_mut() else {
+			return muxer.write(packet);
+		};
+		queue.push(packet);
+		while let Some(p) = queue.pop() {
+			muxer.write(p)?;
+		}
+		Ok(())
 	}
 
 	fn finish(&mut self) -> Result<()> {
@@ -137,6 +181,8 @@ impl Muxer for Output {
 		if !self.called {
 			return Ok(());
 		}
+		self.ensure_muxer(None)?;
+		self.drain()?;
 		self.muxer(None)?.finish()
 	}
 }

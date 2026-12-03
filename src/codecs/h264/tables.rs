@@ -468,7 +468,10 @@ pub static CABAC_INIT: [[(i8, i8); 4]; 460] = [
 ];
 
 /// `rangeTabLPS[pStateIdx][qCodIRangeIdx]` (Table 9-44).
-pub static RANGE_LPS: [[u8; 4]; 64] = [
+pub static RANGE_LPS: [[u8; 4]; 64] = RANGE_LPS_TABLE;
+
+/// [`RANGE_LPS`] as a constant, for tables built at compile time.
+pub const RANGE_LPS_TABLE: [[u8; 4]; 64] = [
 	[128, 176, 208, 240],
 	[128, 167, 197, 227],
 	[128, 158, 187, 216],
@@ -536,7 +539,10 @@ pub static RANGE_LPS: [[u8; 4]; 64] = [
 ];
 
 /// `transIdxLPS` and `transIdxMPS` per state (Table 9-45).
-pub static TRANS_IDX: [(u8, u8); 64] = [
+pub static TRANS_IDX: [(u8, u8); 64] = TRANS_IDX_TABLE;
+
+/// [`TRANS_IDX`] as a constant, for tables built at compile time.
+pub const TRANS_IDX_TABLE: [(u8, u8); 64] = [
 	(0, 1),
 	(0, 2),
 	(1, 3),
