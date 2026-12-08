@@ -11,7 +11,7 @@ thread counts too, through the muxer's DTS interleaving queue.
 
 | Where | Model (FFmpeg equivalent) | Code |
 | --- | --- | --- |
-| H.264 decoder | frame threading: picture N+1 waits only for the reference rows it reads (`pthread_frame.c`, `ff_thread_await_progress`) | `codecs/h264/decoder.rs`, `dpb.rs` (`PicData`) |
+| H.264 decoder | frame threading: picture N+1 waits only for the reference rows it reads, once per macroblock (`pthread_frame.c`, `ff_thread_await_progress`, `h264_mb.c` `await_references`) | `codecs/h264/decoder.rs`, `dpb.rs` (`PicData`), `inter.rs` (`await_references`) |
 | HEVC decoder | frame threading with per-CTB-row progress, plus optional WPP row threading from the entry points (`hevc_refs.c` / `pthread_frame.c`; `hls_decode_entry_wpp`) | `codecs/hevc/decoder.rs`, `picture.rs` (`RefPic`), `filter.rs` (`advance`), `wpp.rs` |
 | VP9 decoder | frame threading for one-tile-column frames: entropy decoding on the calling thread, reconstruction on workers, picture N+1 waiting only for the reference rows it reads (`vp9.c` two-pass mode + `pthread_frame.c`); tile-column threading otherwise, with the loop filter one superblock row behind (`decode_tiles_mt` + `loopfilter_proc`) | `codecs/vp9/frame_threads.rs`, `codecs/vp9/tile_threads.rs` |
 | `transcode` / CLI | demux, decode and encode+mux on separate threads (FFmpeg 7's threaded `ffmpeg`), DTS-interleaved muxing (`av_interleaved_write_frame`) | `transcode.rs` (`run_pipelined`), `container/interleave.rs`, `io/output.rs` |
@@ -45,11 +45,29 @@ HEVC levels separately). The `Decoder` trait implementations (which the resolver
   rows `< 16d-3`, chroma rows `< 8d-2` and the motion of MB rows `< d` are
   final. Those rows are copied into `PicData::live` (an `RwLock`) and
   `Progress` is raised.
-* **Readers wait for what they read.** Motion compensation computes the
-  bottom row its 6-tap/bilinear window touches (clamped to the picture,
-  like edge extension) and calls `PicData::with(need, …)`. Temporal and
-  spatial direct do the same for the co-located motion. Finished pictures
-  are read lock-free from a `OnceLock`.
+* **Readers wait for what they read, once per macroblock.** Before
+  predicting an inter macroblock, `await_references` lists its prediction
+  rectangles (the same list `motion_compensate` then walks), computes for
+  each one the bottom row its 6-tap/bilinear window touches (clamped to
+  the picture, like edge extension), keeps the furthest row per
+  referenced picture, and calls `PicData::await_progress` once per picture
+  (FFmpeg's `await_references`). The blocks are then predicted with
+  `PicData::with_awaited`, which never blocks. A macroblock with 16
+  partitions used to take 16 waits (and up to 16 sleeps and wake-ups as
+  the reference advanced row by row); now it takes at most one per
+  reference. `with_awaited` still checks the bound (an assertion in debug
+  builds, a fallback wait in release), so a wrong bound costs time, never
+  correctness. Temporal and spatial direct still wait per call for the
+  co-located motion rows (`PicData::with`). Finished pictures are read lock-free from a
+  `OnceLock`.
+* **No row copies for non-reference pictures.** A picture with
+  `nal_ref_idc == 0` can never enter a reference list, so no other frame
+  thread reads it before it is complete. It gets no `live` buffer and
+  publishes nothing until `finish` (FFmpeg likewise reports progress only
+  for reference pictures). x264's B frames are non-reference except the
+  middle one of each B-pyramid group, so this skips the row copies of most
+  B frames. Field pairs are still published whole, and one thread
+  publishes nothing.
 * **No deadlock by construction.** Jobs only wait on earlier jobs, the
   pool is FIFO, and at most `threads` pictures are in flight. If a job
   panics, its picture is poisoned and its waiters panic instead of hanging.
@@ -371,10 +389,11 @@ by 15% (inter) to 50% (intra only) with two row threads.
   are three costs. FFmpeg's frame threads share one buffer and need no
   `live` copy; RMP copies each finished row once. RMP takes an `RwLock`
   read for each motion-compensated block while the reference is still
-  being decoded. And the `Condvar` wake-ups. The next steps are batching
-  the waits per macroblock (FFmpeg's `await_references` per MB) and
-  skipping the copy for pictures nobody references (non-reference B
-  frames).
+  being decoded. And the `Condvar` wake-ups. Since these numbers were
+  taken, the waits are batched per macroblock (FFmpeg's
+  `await_references`) and non-reference pictures skip the row copies
+  (above); the per-block `RwLock` read remains. These tables haven't been
+  re-measured yet.
 * For VP9, total CPU rises by 28% at 4 threads (0.71 → 0.91 s), against 15%
   for FFmpeg. The cost is the row hand-over: a workspace → frame copy of
   each superblock row, plus zeroing each workspace per frame.
@@ -391,3 +410,37 @@ by 15% (inter) to 50% (intra only) with two row threads.
 * **HEVC scales like FFmpeg** on 2 vCPUs and on 14 Apple-silicon cores.
   What is left is the single-thread gap (1.6–2.2x for 8-bit; 10-bit is
   level with FFmpeg 9 on the Mac), see `docs/HEVC_AV1_HEAAC_AC3.md`.
+
+## Profile-guided optimisation
+
+`tools/pgo.sh` builds the release `rmp` binary and the `decode` example
+with [cargo-pgo](https://github.com/Kobzol/cargo-pgo): an instrumented
+build, a training run, then a rebuild with the merged profile. Expect
+roughly 5–15% on decoders. The profile tells LLVM which branches are hot
+(CABAC and bitstream readers, MC and IDCT dispatch, entropy loops), which
+mostly helps code layout and inlining in the serial, branchy parts that
+SIMD doesn't reach.
+
+```bash
+cargo install cargo-pgo
+rustup component add llvm-tools-preview   # llvm-profdata matching rustc's LLVM
+tools/pgo.sh                              # or: tools/pgo.sh clip1.mp4 clip2.mkv
+# -> target/<host-triple>/release/rmp and .../examples/decode
+```
+
+* **Training set.** Every media file in `tests/fixtures` (each video and
+  audio codec), decoded single-threaded three times and once with all
+  cores (the frame-threaded paths need counts of their own), plus CLI
+  transcodes through the H.264, AAC, Opus and FLAC encoders. Clips passed
+  as arguments, or else any `.mp4`/`.mkv`/`.webm` in `target/bench/`, are
+  decoded too. The fixtures cover every path but are tiny, so real clips
+  make for a better profile: train on what you ship.
+* **It changes no output.** PGO only moves and inlines code; the bit-exact
+  tests apply unchanged. It uses the normal `release` profile (fat LTO,
+  one codegen unit).
+* **Toolchain match.** `llvm-profdata` must come from the same LLVM major
+  version as `rustc` (`rustc -vV`), which is what `llvm-tools-preview`
+  provides. A distribution `llvm-profdata` of an older LLVM can't read the
+  profiles. The script needs only that; BOLT, which `cargo pgo info` also
+  looks for, is optional.
+* The script runs on the bash 3.2 that macOS ships.

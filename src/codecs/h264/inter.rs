@@ -51,6 +51,9 @@ fn clip3(lo: i32, hi: i32, v: i32) -> i32 {
 	v.clamp(lo, hi)
 }
 
+/// A prediction rectangle in 4x4 units: x, y, width, height.
+type Rect = (usize, usize, usize, usize);
+
 /// Raster 4x4 index → 8x8 block index.
 #[inline]
 fn b8_of(idx: usize) -> usize {
@@ -503,27 +506,11 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 				predict(&self.f.y, &self.f.cb, &self.f.cr, c);
 				continue;
 			}
-			// Frame threading (FFmpeg `await_references`): wait until the
-			// reference rows this block reads are final. The 6-tap window
-			// reaches 3 rows below the block, the bilinear chroma one 1 row;
-			// coordinates outside the picture are clamped onto its edge. A
-			// field's rows are every other row of the frame.
+			// Frame threading: `await_references` has already waited, once
+			// for the whole macroblock, for every row this block reads.
 			let data = &r.pic.data;
-			let (rows, crows) = match rpar {
-				Some(_) => (self.f.y.height / 2, self.f.cb.height / 2),
-				None => (self.f.y.height, self.f.cb.height),
-			};
-			let frame_row = |v: i32, n: usize| -> usize {
-				let v = v.clamp(0, n as i32 - 1) as usize;
-				match rpar {
-					Some(p) => 2 * v + p,
-					None => v,
-				}
-			};
-			let luma_bottom = frame_row(ly + bh as i32 + 2, rows);
-			let chroma_bottom = frame_row(cy + cbh as i32, crows);
-			let need = data.need_luma(luma_bottom).max(data.need_chroma(chroma_bottom));
-			data.with(need, |p| predict(&p.y, &p.cb, &p.cr, c));
+			let need = self.ref_need(r, mv, py, bh);
+			data.with_awaited(need, |p| predict(&p.y, &p.cb, &p.cr, c));
 		}
 		let w_luma = self.weighting(refs, 0);
 		let (l0, l1) = (&luma[0][..], &luma[1][..]);
@@ -555,42 +542,124 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 		Ok(())
 	}
 
-	/// Motion-compensated prediction of a whole inter macroblock.
-	pub fn motion_compensate(&mut self, cur: &MbInfo, mb_type: Option<MbType>) -> MbResult<()> {
-		let direct_rects = |s: &mut Self, b8: usize| -> MbResult<()> {
+	/// The progress `r` must reach before a block `bh` rows tall at luma
+	/// row `py` of the current macroblock's view, moved by `mv`, can be
+	/// predicted from it (only the vertical extent matters): the 6-tap luma window reaches 3 rows
+	/// below the block, the bilinear chroma one 1 row; coordinates outside
+	/// the picture are clamped onto its edge, and a field's rows are every
+	/// other row of the frame.
+	fn ref_need(&self, r: &RefPic<T>, mv: [i16; 2], py: usize, bh: usize) -> u32 {
+		let (field, _, _) = self.mb_view();
+		let c422 = self.c422;
+		let my = i32::from(mv[1]);
+		let ly = py as i32 + (my >> 2);
+		let rpar = r.parity;
+		let mcy = match (c422, field, rpar) {
+			(false, Some(cp), Some(rp)) => my + 2 * (cp as i32 - rp as i32),
+			_ => my,
+		};
+		let (cpy, cbh) = if c422 { (py, bh) } else { (py / 2, bh / 2) };
+		let cy = if c422 { cpy as i32 + (mcy >> 2) } else { cpy as i32 + (mcy >> 3) };
+		let (rows, crows) = match rpar {
+			Some(_) => (self.f.y.height / 2, self.f.cb.height / 2),
+			None => (self.f.y.height, self.f.cb.height),
+		};
+		let frame_row = |v: i32, n: usize| -> usize {
+			let v = v.clamp(0, n as i32 - 1) as usize;
+			match rpar {
+				Some(p) => 2 * v + p,
+				None => v,
+			}
+		};
+		let data = &r.pic.data;
+		let luma_bottom = frame_row(ly + bh as i32 + 2, rows);
+		let chroma_bottom = frame_row(cy + cbh as i32, crows);
+		data.need_luma(luma_bottom).max(data.need_chroma(chroma_bottom))
+	}
+
+	/// Frame threading (FFmpeg `await_references`): waits, once per
+	/// referenced picture, until every row that any block of the
+	/// macroblock reads is final. Blocks are then predicted without
+	/// touching the progress counters again.
+	fn await_references(&self, cur: &MbInfo, rects: &[Rect]) {
+		/// At most 2 lists x 16 blocks.
+		const MAX: usize = 32;
+		let mut waits: [(u32, u32); MAX] = [(0, 0); MAX];
+		let mut refs: [Option<&RefPic<T>>; MAX] = [None; MAX];
+		let mut n = 0;
+		let (_, _, my0) = self.mb_view();
+		for &(x4, y4, _, h4) in rects {
+			let idx = y4 * 4 + x4;
+			let b8 = b8_of(idx);
+			for list in 0..2 {
+				let ref_idx = cur.ref_idx[list][b8];
+				if ref_idx < 0 {
+					continue;
+				}
+				// A missing reference is reported by the prediction itself.
+				let Some(Some(r)) = self.list(list).get(ref_idx as usize) else { continue };
+				if r.pic.id == self.cur_id || r.pic.data.is_done() {
+					continue;
+				}
+				let need = self.ref_need(r, cur.mv[list][idx], my0 + y4 * 4, h4 * 4);
+				let id = r.pic.id;
+				match waits[..n].iter_mut().find(|w| w.0 == id) {
+					Some(w) => w.1 = w.1.max(need),
+					None if n < MAX => {
+						waits[n] = (id, need);
+						refs[n] = Some(r);
+						n += 1;
+					}
+					// Unreachable (bounded above); waiting per block covers it.
+					None => {}
+				}
+			}
+		}
+		for (&(_, need), r) in waits[..n].iter().zip(refs[..n].iter().flatten()) {
+			r.pic.data.await_progress(need);
+		}
+	}
+
+	/// The prediction rectangles (4x4 units: x, y, w, h) of an inter
+	/// macroblock, in prediction order. Returns how many were written.
+	fn mc_rects(&self, cur: &MbInfo, mb_type: Option<MbType>, out: &mut [Rect; 16]) -> usize {
+		let mut n = 0;
+		let mut push = |r: Rect| {
+			out[n] = r;
+			n += 1;
+		};
+		let direct_8x8 = self.sps.direct_8x8_inference;
+		let direct_rects = |push: &mut dyn FnMut(Rect), b8: usize| {
 			let (bx, by) = ((b8 % 2) * 2, (b8 / 2) * 2);
-			if s.sps.direct_8x8_inference {
-				s.mc_rect(cur, bx, by, 2, 2)
+			if direct_8x8 {
+				push((bx, by, 2, 2));
 			} else {
 				for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-					s.mc_rect(cur, bx + dx, by + dy, 1, 1)?;
+					push((bx + dx, by + dy, 1, 1));
 				}
-				Ok(())
 			}
 		};
 		match (cur.kind, mb_type) {
-			(MbKind::PSkip, _) => self.mc_rect(cur, 0, 0, 4, 4),
+			(MbKind::PSkip, _) => push((0, 0, 4, 4)),
 			(MbKind::BSkip, _) | (_, Some(MbType::Direct)) => {
 				for b8 in 0..4 {
-					direct_rects(self, b8)?;
+					direct_rects(&mut push, b8);
 				}
-				Ok(())
 			}
-			(_, Some(MbType::Inter { shape: Shape::S16x16, .. })) => self.mc_rect(cur, 0, 0, 4, 4),
+			(_, Some(MbType::Inter { shape: Shape::S16x16, .. })) => push((0, 0, 4, 4)),
 			(_, Some(MbType::Inter { shape: Shape::S16x8, .. })) => {
-				self.mc_rect(cur, 0, 0, 4, 2)?;
-				self.mc_rect(cur, 0, 2, 4, 2)
+				push((0, 0, 4, 2));
+				push((0, 2, 4, 2));
 			}
 			(_, Some(MbType::Inter { shape: Shape::S8x16, .. })) => {
-				self.mc_rect(cur, 0, 0, 2, 4)?;
-				self.mc_rect(cur, 2, 0, 2, 4)
+				push((0, 0, 2, 4));
+				push((2, 0, 2, 4));
 			}
 			(_, Some(MbType::Inter { shape: Shape::S8x8, .. })) => {
-				let subs = self.sub_types;
-				for (b8, s) in subs.iter().enumerate() {
+				for (b8, s) in self.sub_types.iter().enumerate() {
 					let (bx, by) = ((b8 % 2) * 2, (b8 / 2) * 2);
 					if s.pred == Pred::Direct {
-						direct_rects(self, b8)?;
+						direct_rects(&mut push, b8);
 						continue;
 					}
 					for part in 0..s.parts {
@@ -600,12 +669,24 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 							(1, 2) => (bx + part, by),
 							_ => (bx + part % 2, by + part / 2),
 						};
-						self.mc_rect(cur, x4, y4, s.w, s.h)?;
+						push((x4, y4, s.w, s.h));
 					}
 				}
-				Ok(())
 			}
-			_ => Ok(()),
+			_ => {}
 		}
+		n
+	}
+
+	/// Motion-compensated prediction of a whole inter macroblock.
+	pub fn motion_compensate(&mut self, cur: &MbInfo, mb_type: Option<MbType>) -> MbResult<()> {
+		let mut rects = [(0, 0, 0, 0); 16];
+		let n = self.mc_rects(cur, mb_type, &mut rects);
+		let rects = &rects[..n];
+		self.await_references(cur, rects);
+		for &(x4, y4, w4, h4) in rects {
+			self.mc_rect(cur, x4, y4, w4, h4)?;
+		}
+		Ok(())
 	}
 }

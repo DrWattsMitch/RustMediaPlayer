@@ -630,7 +630,7 @@ impl<T: Pixel> Engine<T> {
 				let mb_ch = if c422 { 16 } else { 8 };
 				// Field pairs are published whole.
 				let whole = header.field_pic;
-				let publish = c.pool.is_some() && !whole;
+				let publish = publish_rows(c, &header);
 				let live = if publish {
 					// Readers only touch rows after they have been published into
 					// `live`, so its old contents are never seen.
@@ -683,7 +683,7 @@ impl<T: Pixel> Engine<T> {
 					data: pic.data.clone(),
 					id: pic.id,
 					conceal_ref,
-					publish: c.pool.is_some() && !header.field_pic,
+					publish: publish_rows(c, &header),
 					pools: self.pools.clone(),
 				};
 				match parity {
@@ -696,6 +696,17 @@ impl<T: Pixel> Engine<T> {
 			}
 		}
 	}
+}
+
+/// Whether a picture's rows are copied into its shared buffer as they are
+/// deblocked, for other frame threads to predict from before it is done.
+/// Only frames that can be referenced need it: a non-reference picture
+/// (`nal_ref_idc == 0`) never enters a reference list, so nobody reads it
+/// before completion and the row copies would be wasted (FFmpeg likewise
+/// reports progress only for reference pictures). Field pairs are
+/// published whole, and single-threaded decoding has no readers at all.
+fn publish_rows(c: &Common, header: &SliceHeader) -> bool {
+	c.pool.is_some() && !header.field_pic && header.nal_ref_idc != 0
 }
 
 /// The slices of one frame or field.

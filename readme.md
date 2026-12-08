@@ -28,6 +28,9 @@ This compiles `rmp` and places it in your Cargo bin directory. (The `rmp`
 crate on crates.io is an unrelated MessagePack library, so
 `cargo install rmp` doesn't install this tool.)
 
+For the fastest binary, `tools/pgo.sh` builds a profile-guided release
+(cargo-pgo; typically 5–15% faster decoding, see `docs/THREADING.md`).
+
 To use RMP as a library, add it as a Git dependency:
 
 ```toml

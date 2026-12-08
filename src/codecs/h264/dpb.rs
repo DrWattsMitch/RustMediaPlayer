@@ -179,6 +179,43 @@ impl<T: Pixel> PicData<T> {
 		f(&live)
 	}
 
+	/// Blocks until progress reaches `need` (FFmpeg `ff_thread_await_progress`).
+	/// The inter predictor calls this once per macroblock for each picture
+	/// it references, with the furthest row any of its blocks reads, and
+	/// then reads each block with [`Self::with_awaited`].
+	#[inline]
+	pub fn await_progress(&self, need: u32) {
+		if self.done.get().is_some() {
+			return;
+		}
+		self.progress.wait_for(need);
+		self.check_poison();
+	}
+
+	/// Runs `f` on the picture without blocking: the caller has already
+	/// called [`Self::await_progress`] for a row at least as far down as
+	/// `need`. A wrong bound is a bug (asserted in debug builds); release
+	/// builds fall back to waiting rather than read rows that aren't final.
+	#[inline]
+	pub fn with_awaited<R>(&self, need: u32, f: impl FnOnce(&PicPlanes<T>) -> R) -> R {
+		if let Some(done) = self.done.get() {
+			return f(done);
+		}
+		debug_assert!(self.progress.get() >= need, "h264: reference row read before it was awaited");
+		if self.progress.get() < need {
+			// Never read rows that aren't final, even if a caller got the
+			// bound wrong: fall back to waiting here.
+			return self.with(need, f);
+		}
+		let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+		if live.y.data.is_empty() {
+			// Completed (and `live` released) since the progress check.
+			drop(live);
+			return f(self.wait_done());
+		}
+		f(&live)
+	}
+
 	/// The complete picture, waiting for it if necessary.
 	pub fn wait_done(&self) -> &PicPlanes<T> {
 		self.progress.wait_for(self.mb_h + 1);
