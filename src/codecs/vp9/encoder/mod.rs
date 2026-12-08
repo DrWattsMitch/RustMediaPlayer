@@ -510,6 +510,8 @@ impl Vp9EncoderState {
 			lf_table: [[[0; 2]; 4]; 8],
 			coefs: vec![0; 32 * 32],
 			scratch: inter::Scratch::default(),
+			ft: Default::default(),
+			token_cache: Box::new([0; 1024]),
 			h,
 		};
 		fd.setup_segment_tables(&self.persistent);

@@ -2,6 +2,7 @@
 //! reconstruction and the [`crate::core::Decoder`] implementation (spec
 //! §6.4, §8.4 – §8.10; libvpx `vp9_decodeframe.c`, `vp9_decoder.c`).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::header::{
@@ -29,6 +30,11 @@ use crate::message::{Message, Result};
 #[path = "tile_threads.rs"]
 mod tile_threads;
 pub(super) use tile_threads::TilePool;
+
+#[path = "frame_threads.rs"]
+mod frame_threads;
+use frame_threads::{BlockRec, FrameThreading, Pass, ReconJob};
+pub(super) use frame_threads::{FramePic, SlotPic};
 
 fn corrupt(what: &'static str) -> Message {
 	Message::Codec(what)
@@ -87,6 +93,32 @@ impl<P: Px> Picture<P> {
 				aligned_w: aw >> sx,
 				aligned_h: ah >> sy,
 			}
+		};
+		Self {
+			planes: [plane(0, 0), plane(ss_x, ss_y), plane(ss_x, ss_y)],
+			width,
+			height,
+			ss_x,
+			ss_y,
+			bit_depth,
+			key_frame: false,
+			rgb: false,
+		}
+	}
+
+	/// [`Self::new`]'s geometry without samples (the parse pass of frame
+	/// threading, see `frame_threads.rs`).
+	pub(super) fn shell(width: u32, height: u32, ss_x: usize, ss_y: usize, bit_depth: u8) -> Self {
+		let (w, h) = (width as usize, height as usize);
+		let (aw, ah) = (w.next_multiple_of(8), h.next_multiple_of(8));
+		let sw = w.next_multiple_of(64);
+		let plane = |sx: usize, sy: usize| Plane {
+			data: Pooled::default(),
+			stride: sw >> sx,
+			width: (w + sx) >> sx,
+			height: (h + sy) >> sy,
+			aligned_w: aw >> sx,
+			aligned_h: ah >> sy,
 		};
 		Self {
 			planes: [plane(0, 0), plane(ss_x, ss_y), plane(ss_x, ss_y)],
@@ -366,6 +398,10 @@ pub struct FrameDecoder<P = u8> {
 	pub(super) lf_table: [[[u8; 2]; 4]; 8],
 	pub(super) coefs: Vec<i32>,
 	pub(super) scratch: inter::Scratch<P>,
+	/// Two-pass (frame-threaded) decoding state.
+	pub(super) ft: FrameThreading<P>,
+	/// Scratch of [`residual::decode_coefs`].
+	pub(super) token_cache: Box<[u8; 1024]>,
 }
 
 impl<P: Px> FrameDecoder<P> {
@@ -427,6 +463,10 @@ impl<P: Px> FrameDecoder<P> {
 		};
 		self.left_nz = [[0; 16]; 3];
 		self.left_partition = [0; 8];
+		if self.ft.pass == Pass::Parse {
+			let n = self.ft.log.blocks.len();
+			self.ft.log.sb_rows.push(n);
+		}
 		let mut mi_col = self.tile.mi_col_start;
 		while mi_col < self.tile.mi_col_end {
 			self.decode_partition(r, mi_row, mi_col, bs::B64X64, 4)?;
@@ -568,6 +608,10 @@ impl<P: Px> FrameDecoder<P> {
 			return Err(corrupt("vp9: invalid block size for the chroma subsampling"));
 		}
 		let mut mi = self.read_mode_info(r, &p, bsize, sub_w, sub_h)?;
+		let parse = self.ft.pass == Pass::Parse;
+		if parse {
+			self.ft.log.blocks.push(BlockRec { p, mi });
+		}
 		if mi.skip {
 			for plane in 0..3 {
 				let (sx, sy) = self.plane_ss(plane);
@@ -583,14 +627,20 @@ impl<P: Px> FrameDecoder<P> {
 
 		if !mi.is_inter() {
 			for plane in 0..3 {
-				self.reconstruct_plane(r, &p, &mi, plane, true)?;
+				self.reconstruct_plane(Some(&mut *r), &p, &mi, plane, true);
 			}
 		} else {
-			self.predict_inter(&p, &mi)?;
+			if parse {
+				// The reconstruction pass must not fail: check the references
+				// here (`predict_inter` reports the same errors).
+				self.check_refs(&mi)?;
+			} else {
+				self.predict_inter(&p, &mi)?;
+			}
 			if !mi.skip {
 				let mut eobs = 0;
 				for plane in 0..3 {
-					eobs += self.reconstruct_plane(r, &p, &mi, plane, false)?;
+					eobs += self.reconstruct_plane(Some(&mut *r), &p, &mi, plane, false);
 				}
 				if bsize >= bs::B8X8 && eobs == 0 {
 					// No residual: the loop filter treats the block as skipped
@@ -611,14 +661,19 @@ impl<P: Px> FrameDecoder<P> {
 
 	/// Intra prediction (when `intra`) and residual of one plane, transform
 	/// block by transform block. Returns the sum of the end-of-blocks.
+	///
+	/// The tokens come from `r`, or with `None` (reconstruction pass) from
+	/// the log. In the parse pass there is no pixel work: the tokens go to
+	/// the log.
 	fn reconstruct_plane(
 		&mut self,
-		r: &mut BoolDecoder,
+		mut r: Option<&mut BoolDecoder>,
 		p: &BlockPos,
 		mi: &ModeInfo,
 		plane: usize,
 		intra: bool,
-	) -> Result<usize> {
+	) -> usize {
+		let parse = self.ft.pass == Pass::Parse;
 		let (sx, sy) = self.plane_ss(plane);
 		let tx_size = if plane == 0 { mi.tx_size } else { uv_tx_size(mi.sb_type, mi.tx_size, sx, sy) };
 		let n4w = (p.bw * 2) >> sx;
@@ -640,12 +695,23 @@ impl<P: Px> FrameDecoder<P> {
 				let x = x0 + col * 4;
 				let y = y0 + row * 4;
 				let mut tx_type = DCT_DCT;
-				if intra {
-					let mode = if plane == 0 {
+				let mode = intra.then(|| {
+					if plane == 0 {
 						if mi.sb_type < bs::B8X8 { mi.sub_modes[(row << 1) + col] } else { mi.mode }
 					} else {
 						mi.uv_mode
-					};
+					}
+				});
+				if let Some(mode) = mode
+					&& plane == 0
+					&& !lossless
+				{
+					tx_type = MODE_TO_TX_TYPE[usize::from(mode)];
+				}
+				// The parse pass needs the transform type, not the pixels.
+				if let Some(mode) = mode
+					&& !parse
+				{
 					let pl = &mut self.pic.planes[plane];
 					let edges = Edges {
 						have_top: row > 0 || p.have_above,
@@ -658,13 +724,17 @@ impl<P: Px> FrameDecoder<P> {
 					};
 					let stride = pl.stride;
 					intra::predict(&mut pl.data, stride, x, y, tx_size, mode, &edges, self.bit_depth);
-					if plane == 0 && !lossless {
-						tx_type = MODE_TO_TX_TYPE[usize::from(mode)];
-					}
 				}
 				if !mi.skip {
-					let eob = self.decode_tokens(r, p, mi, plane, col, row, tx_size, tx_type, clip_w, clip_h);
-					if eob > 0 {
+					let eob = match r.as_deref_mut() {
+						Some(r) => {
+							self.decode_tokens(r, p, mi, plane, col, row, tx_size, tx_type, clip_w, clip_h)
+						}
+						None => self.replay_tokens(tx_size, tx_type),
+					};
+					if parse {
+						self.log_tokens(eob, tx_size, tx_type);
+					} else if eob > 0 {
 						let n = 4usize << tx_size;
 						let pl = &mut self.pic.planes[plane];
 						let stride = pl.stride;
@@ -692,7 +762,79 @@ impl<P: Px> FrameDecoder<P> {
 			}
 			row += step;
 		}
-		Ok(eobs)
+		eobs
+	}
+
+	/// Parse pass: moves the coefficients of a transform block just decoded
+	/// into the log (in scan order, `eob` of them) and clears them.
+	fn log_tokens(&mut self, eob: usize, tx_size: u8, tx_type: u8) {
+		let log = &mut self.ft.log;
+		log.eobs.push(eob as u16);
+		if eob > 0 {
+			let sc = residual::scan(tx_size, tx_type);
+			let n = 4usize << tx_size;
+			let coefs = &mut self.coefs[..n * n];
+			let start = log.coefs.len();
+			log.coefs.resize(start + eob, 0);
+			for (d, &pos) in log.coefs[start..].iter_mut().zip(&sc.scan[..eob]) {
+				*d = std::mem::take(&mut coefs[usize::from(pos)]);
+			}
+		}
+	}
+
+	/// Reconstruction pass: the next logged transform block, back into
+	/// `coefs`. Returns its end of block.
+	fn replay_tokens(&mut self, tx_size: u8, tx_type: u8) -> usize {
+		let log = &mut self.ft.log;
+		let eob = usize::from(log.eobs[log.next_eob]);
+		log.next_eob += 1;
+		if eob > 0 {
+			let sc = residual::scan(tx_size, tx_type);
+			let n = 4usize << tx_size;
+			let coefs = &mut self.coefs[..n * n];
+			let vals = &log.coefs[log.next_coef..log.next_coef + eob];
+			for (&pos, &v) in sc.scan[..eob].iter().zip(vals) {
+				coefs[usize::from(pos)] = v;
+			}
+			log.next_coef += eob;
+		}
+		eob
+	}
+
+	/// The errors `predict_inter` would report for this block's references.
+	fn check_refs(&self, mi: &ModeInfo) -> Result<()> {
+		for k in 0..1 + usize::from(mi.has_second_ref()) {
+			let idx = (mi.ref_frame[k] - 1) as usize;
+			if self.refs[idx].is_none() && self.ft.live_refs[idx].is_none() {
+				return Err(corrupt("vp9: block uses a missing reference"));
+			}
+			if !self.ref_scale[idx].valid {
+				return Err(corrupt("vp9: reference frame has invalid dimensions"));
+			}
+		}
+		Ok(())
+	}
+
+	/// Reconstruction pass: superblock row `k` of the log.
+	pub(super) fn recon_sb_row(&mut self, k: usize) {
+		let log = &self.ft.log;
+		let (a, b) = (log.sb_rows[k], log.sb_rows.get(k + 1).copied().unwrap_or(log.blocks.len()));
+		for i in a..b {
+			let BlockRec { p, mi } = self.ft.log.blocks[i];
+			if !mi.is_inter() {
+				for plane in 0..3 {
+					self.reconstruct_plane(None, &p, &mi, plane, true);
+				}
+			} else {
+				// The parse pass checked the references.
+				let _ = self.predict_inter(&p, &mi);
+				if !mi.skip {
+					for plane in 0..3 {
+						self.reconstruct_plane(None, &p, &mi, plane, false);
+					}
+				}
+			}
+		}
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -727,8 +869,18 @@ impl<P: Px> FrameDecoder<P> {
 			eob_branch: &mut self.counts.eob_branch[usize::from(tx_size)][plane_type][reference],
 		});
 		let cat6 = residual::cat6(self.bit_depth);
-		let eob =
-			residual::decode_coefs(r, probs, counts, &mut self.coefs, tx_size, dq, ctx, &sc, cat6);
+		let eob = residual::decode_coefs(
+			r,
+			&mut self.token_cache,
+			probs,
+			counts,
+			&mut self.coefs,
+			tx_size,
+			dq,
+			ctx,
+			&sc,
+			cat6,
+		);
 		let nz = u8::from(eob > 0);
 		for k in 0..n {
 			let v = if tx_size > 0 && clip_w != 0 && col + k >= clip_w { 0 } else { nz };
@@ -749,65 +901,108 @@ impl<P: Px> FrameDecoder<P> {
 		let refs = 1 + usize::from(mi.has_second_ref());
 		for k in 0..refs {
 			let idx = (mi.ref_frame[k] - 1) as usize;
+			let scale = self.ref_scale[idx];
+			if let Some(live) = self.ft.live_refs[idx].clone() {
+				// Still being reconstructed: wait for the rows this block
+				// reads (all of them for a scaled reference).
+				if !scale.valid {
+					return Err(corrupt("vp9: reference frame has invalid dimensions"));
+				}
+				let need = if scale.scaled() { u32::MAX } else { self.ref_rows_needed(p, mi, k, &live) };
+				live.with_planes(need, |planes| self.predict_from(p, mi, k, &planes, scale));
+				continue;
+			}
 			let reference =
 				self.refs[idx].clone().ok_or(corrupt("vp9: block uses a missing reference"))?;
-			let scale = self.ref_scale[idx];
 			if !scale.valid {
 				return Err(corrupt("vp9: reference frame has invalid dimensions"));
 			}
-			let scaled = scale.scaled();
-			for plane in 0..3 {
-				let (sx, sy) = self.plane_ss(plane);
-				let src = &reference.planes[plane];
-				let src =
-					RefPlane { data: &src.data, stride: src.stride, width: src.width, height: src.height };
-				let dst = &mut self.pic.planes[plane];
-				let stride = dst.stride;
-				let x0 = (p.col * 8) >> sx;
-				let y0 = (p.row * 8) >> sy;
-				let n4w = (p.bw * 2) >> sx;
-				let n4h = (p.bh * 2) >> sy;
-				let filter = mi.interp_filter;
-				let avg = k == 1;
-				let max = self.max;
-				let one = |sc: &mut inter::Scratch<P>, dst: &mut [P], x: usize, y: usize, w, h, mv| {
-					if scaled {
-						let pos = scaled_position(p, &scale, mv, sx, sy, n4w * 4, n4h * 4, x, y);
-						inter::predict_scaled(
-							sc,
-							&src,
-							dst,
-							stride,
-							x0 + x,
-							y0 + y,
-							w,
-							h,
-							pos,
-							filter,
-							avg,
-							max,
-						);
-					} else {
-						let (mr, mc) =
-							(i32::from(mv.row) * (2 - sy as i32), i32::from(mv.col) * (2 - sx as i32));
-						inter::predict(sc, &src, dst, stride, x0 + x, y0 + y, w, h, mr, mc, filter, avg, max);
-					}
-				};
-				if mi.sb_type < bs::B8X8 {
-					let mut i = 0;
-					for y in 0..n4h {
-						for x in 0..n4w {
-							let mv = average_split_mv(mi, k, i, sx, sy);
-							i += 1;
-							one(&mut self.scratch, &mut dst.data, 4 * x, 4 * y, 4, 4, mv);
-						}
-					}
-				} else {
-					one(&mut self.scratch, &mut dst.data, 0, 0, n4w * 4, n4h * 4, mi.mv[k]);
-				}
-			}
+			let planes: [RefPlane<P>; 3] = std::array::from_fn(|i| {
+				let s = &reference.planes[i];
+				RefPlane { data: &s.data, stride: s.stride, width: s.width, height: s.height }
+			});
+			self.predict_from(p, mi, k, &planes, scale);
 		}
 		Ok(())
+	}
+
+	/// The progress of `live` at which every row the prediction of `mi`'s
+	/// reference `k` reads is final: the bottom of each part's 8-tap window
+	/// (rows `-3..=4` around the displaced part), clamped to the plane as
+	/// edge extension does.
+	fn ref_rows_needed(&self, p: &BlockPos, mi: &ModeInfo, k: usize, live: &FramePic<P>) -> u32 {
+		let mut need = 0;
+		for plane in 0..3 {
+			let (sx, sy) = self.plane_ss(plane);
+			let height =
+				if plane == 0 { live.height as usize } else { (live.height as usize + sy) >> sy };
+			let y0 = (p.row * 8) >> sy;
+			let (n4w, n4h) = ((p.bw * 2) >> sx, (p.bh * 2) >> sy);
+			let mut bottom = |y: usize, h: usize, mv: Mv| {
+				let mr = i64::from(mv.row) * (2 - sy as i64);
+				let last = (y0 + y + h) as i64 - 1 + (mr >> 4) + 4;
+				let last = last.clamp(0, height as i64 - 1) as usize;
+				need = need.max(live.need(plane, last));
+			};
+			if mi.sb_type < bs::B8X8 {
+				let mut i = 0;
+				for y in 0..n4h {
+					for _ in 0..n4w {
+						bottom(4 * y, 4, average_split_mv(mi, k, i, sx, sy));
+						i += 1;
+					}
+				}
+			} else {
+				bottom(0, n4h * 4, mi.mv[k]);
+			}
+		}
+		need
+	}
+
+	/// Motion-compensated prediction of every plane of a block from its
+	/// reference `k`, whose planes are `refp`.
+	fn predict_from(
+		&mut self,
+		p: &BlockPos,
+		mi: &ModeInfo,
+		k: usize,
+		refp: &[RefPlane<P>; 3],
+		scale: RefScale,
+	) {
+		let scaled = scale.scaled();
+		for (plane, src) in refp.iter().enumerate() {
+			let (sx, sy) = self.plane_ss(plane);
+			let dst = &mut self.pic.planes[plane];
+			let stride = dst.stride;
+			let x0 = (p.col * 8) >> sx;
+			let y0 = (p.row * 8) >> sy;
+			let n4w = (p.bw * 2) >> sx;
+			let n4h = (p.bh * 2) >> sy;
+			let filter = mi.interp_filter;
+			let avg = k == 1;
+			let max = self.max;
+			let one = |sc: &mut inter::Scratch<P>, dst: &mut [P], x: usize, y: usize, w, h, mv| {
+				if scaled {
+					let pos = scaled_position(p, &scale, mv, sx, sy, n4w * 4, n4h * 4, x, y);
+					inter::predict_scaled(sc, src, dst, stride, x0 + x, y0 + y, w, h, pos, filter, avg, max);
+				} else {
+					let (mr, mc) = (i32::from(mv.row) * (2 - sy as i32), i32::from(mv.col) * (2 - sx as i32));
+					inter::predict(sc, src, dst, stride, x0 + x, y0 + y, w, h, mr, mc, filter, avg, max);
+				}
+			};
+			if mi.sb_type < bs::B8X8 {
+				let mut i = 0;
+				for y in 0..n4h {
+					for x in 0..n4w {
+						let mv = average_split_mv(mi, k, i, sx, sy);
+						i += 1;
+						one(&mut self.scratch, &mut dst.data, 4 * x, 4 * y, 4, 4, mv);
+					}
+				}
+			} else {
+				one(&mut self.scratch, &mut dst.data, 0, 0, n4w * 4, n4h * 4, mi.mv[k]);
+			}
+		}
 	}
 
 	pub(super) fn loop_filter(&mut self) {
@@ -916,7 +1111,7 @@ fn average_split_mv(mi: &ModeInfo, k: usize, block: usize, sx: usize, sy: usize)
 #[derive(Debug, Clone, Default)]
 pub struct Vp9DecoderState {
 	persistent: Box<Persistent>,
-	slots: [Option<DecodedPicture>; 8],
+	slots: [Option<SlotPic>; 8],
 	color: ColorConfig,
 	/// Size, type and visibility of the previous decoded frame.
 	last_size: (u32, u32),
@@ -946,6 +1141,24 @@ pub struct Vp9DecoderState {
 	/// Error policy and concealment state, used by [`Vp9Decoder`]
 	/// ([`Self::decode_packet`] itself always returns errors).
 	recovery: Recovery,
+	/// Frame threading: the reconstruction workers (created on first use).
+	pool: Option<Arc<crate::codecs::threading::WorkerPool>>,
+	/// Frames whose reconstruction job may still run, oldest first (at most
+	/// `threads + 2`).
+	in_flight: VecDeque<SlotPic>,
+	/// Shown pictures waiting for the output delay.
+	queue: VecDeque<Queued>,
+	/// Packets passed to [`Self::decode_packet`] so far.
+	packets: u64,
+}
+
+/// A shown picture waiting in the output queue.
+#[derive(Debug, Clone)]
+struct Queued {
+	/// The packet that showed it.
+	at: u64,
+	pts: Option<crate::core::Time>,
+	pic: SlotPic,
 }
 
 /// Per-frame arrays kept between frames so decoding a frame doesn't
@@ -973,7 +1186,7 @@ fn refill<T: Clone>(mut v: Vec<T>, len: usize, value: T) -> Vec<T> {
 
 impl RefInfo for Vp9DecoderState {
 	fn ref_size(&self, slot: usize) -> Option<(u32, u32)> {
-		self.slots.get(slot)?.as_ref().map(|p| (p.width(), p.height()))
+		self.slots.get(slot)?.as_ref().map(SlotPic::size)
 	}
 }
 
@@ -982,9 +1195,13 @@ impl Vp9DecoderState {
 		Self::default()
 	}
 
-	/// Like [`Self::new`], decoding tile columns on up to `threads` threads
-	/// while the loop filter follows row by row. Output is identical for
-	/// every thread count.
+	/// Like [`Self::new`], with up to `threads` threads: frames with one
+	/// tile column are frame-threaded (parsed here, reconstructed on
+	/// workers, see `frame_threads.rs`), frames with several are decoded
+	/// tile column by tile column while the loop filter follows row by row.
+	/// Output is identical for every thread count; with frame threading,
+	/// shown pictures are returned `threads + 1` packets later (use
+	/// [`Self::drain`] at the end of the stream).
 	pub fn with_threads(threads: usize) -> Self {
 		Self { threads: threads.clamp(1, crate::codecs::threading::MAX_THREADS), ..Self::default() }
 	}
@@ -1026,11 +1243,46 @@ impl Vp9DecoderState {
 		self.recovery.stats()
 	}
 
-	/// Forgets every reference (after a seek, decoding restarts at the next
-	/// key frame).
+	/// Forgets every reference and every picture still waiting for output
+	/// (after a seek, decoding restarts at the next key frame).
 	pub fn reset(&mut self) {
 		self.drop_references();
+		self.queue.clear();
 		self.recovery.restart();
+	}
+
+	/// Packets a shown picture waits before it is returned: `threads + 1`
+	/// with frame threading, else none. It depends only on the settings,
+	/// never on timing. Two packets more than FFmpeg's `threads - 1`: the
+	/// parse pass runs on one thread, so it must be able to run ahead of
+	/// the reconstructions when a large frame (a key frame, an alt-ref)
+	/// holds it up.
+	fn output_delay(&self) -> u64 {
+		if self.threads > 1 && !self.row_pipeline { self.threads as u64 + 1 } else { 0 }
+	}
+
+	/// Returns every picture still waiting for output, in order (end of
+	/// stream).
+	pub fn drain(&mut self) -> Vec<DecodedPicture> {
+		self.emit(true).into_iter().map(|(p, _)| p).collect()
+	}
+
+	/// Pops the queued pictures whose delay has passed (all with `all`),
+	/// waiting for their reconstruction.
+	fn emit(&mut self, all: bool) -> Vec<(DecodedPicture, Option<crate::core::Time>)> {
+		let delay = self.output_delay();
+		let mut out = Vec::new();
+		while let Some(q) = self.queue.front() {
+			// Shown by packet `at`: returned by the call for packet
+			// `at + delay` (`packets` counts the packets started).
+			if !all && q.at + delay >= self.packets {
+				break;
+			}
+			let q = self.queue.pop_front().expect("front");
+			help_until_done(self.pool.as_deref(), &q.pic);
+			out.push((q.pic.wait(), q.pts));
+		}
+		out
 	}
 
 	/// Back to a fresh decoder (references, probabilities, segmentation),
@@ -1039,6 +1291,10 @@ impl Vp9DecoderState {
 		let fresh = Self {
 			threads: self.threads,
 			row_pipeline: self.row_pipeline,
+			pool: self.pool.take(),
+			in_flight: std::mem::take(&mut self.in_flight),
+			queue: std::mem::take(&mut self.queue),
+			packets: self.packets,
 			tile_pool: std::mem::take(&mut self.tile_pool),
 			tile_pool_wide: std::mem::take(&mut self.tile_pool_wide),
 			planes: std::mem::take(&mut self.planes),
@@ -1055,28 +1311,51 @@ impl Vp9DecoderState {
 	fn decode_resilient(&mut self, packet: &Packet) -> Result<Vec<Frame>> {
 		let key = header::is_key_frame(&packet.data);
 		if !self.recovery.admits(key) {
-			return Ok(self.recovery.skipped(packet.pts));
+			// Pictures still queued go first, as they would have without the
+			// output delay.
+			let mut frames = self.queued_frames(true)?;
+			frames.extend(self.recovery.skipped(packet.pts));
+			return Ok(frames);
 		}
-		let pictures = match self.decode_packet(&packet.data) {
+		let pictures = match self.decode_queued(&packet.data, packet.pts) {
 			Ok(p) => p,
 			Err(e) => {
-				if self.recovery.policy() == ErrorPolicy::Conceal {
-					self.drop_references();
+				if self.recovery.policy() == ErrorPolicy::Strict {
+					// The queued pictures stay for the next call.
+					return self.recovery.failed(e, packet.pts, "vp9");
 				}
-				return self.recovery.failed(e, packet.pts, "vp9");
+				// Pictures of earlier packets first, so concealment repeats
+				// the same picture as without the delay.
+				let mut frames = self.queued_frames(true)?;
+				self.drop_references();
+				frames.extend(self.recovery.failed(e, packet.pts, "vp9")?);
+				return Ok(frames);
 			}
 		};
 		if key {
 			self.recovery.resynced();
 		}
+		self.frames_of(pictures)
+	}
+
+	/// The queued pictures due now (all with `all`), as frames.
+	fn queued_frames(&mut self, all: bool) -> Result<Vec<Frame>> {
+		let pictures = self.emit(all);
+		self.frames_of(pictures)
+	}
+
+	fn frames_of(
+		&mut self,
+		pictures: Vec<(DecodedPicture, Option<crate::core::Time>)>,
+	) -> Result<Vec<Frame>> {
 		let mut frames = Vec::with_capacity(pictures.len());
-		for pic in pictures {
+		for (pic, pts) in pictures {
 			let pixel = pic.pixel().ok_or(Message::Codec(if pic.rgb() {
 				"vp9: 10/12-bit sRGB output is not supported"
 			} else {
 				"vp9: 4:4:0 output is not supported"
 			}))?;
-			frames.push(Frame::Video(pic.to_frame(pixel, packet.pts)));
+			frames.push(Frame::Video(pic.to_frame(pixel, pts)));
 		}
 		self.recovery.decoded(&frames);
 		Ok(frames)
@@ -1085,16 +1364,36 @@ impl Vp9DecoderState {
 	/// Decodes one packet (a frame or a superframe); returns the pictures
 	/// to show, in order.
 	pub fn decode_packet(&mut self, data: &[u8]) -> Result<Vec<DecodedPicture>> {
-		let mut shown = Vec::new();
-		for frame in header::split_superframe(data) {
-			if let Some(pic) = self.decode_frame(frame)? {
-				shown.push(pic);
-			}
-		}
-		Ok(shown)
+		Ok(self.decode_queued(data, None)?.into_iter().map(|(p, _)| p).collect())
 	}
 
-	fn decode_frame(&mut self, data: &[u8]) -> Result<Option<DecodedPicture>> {
+	/// [`Self::decode_packet`], with the pictures' `pts` carried through
+	/// the output queue.
+	fn decode_queued(
+		&mut self,
+		data: &[u8],
+		pts: Option<crate::core::Time>,
+	) -> Result<Vec<(DecodedPicture, Option<crate::core::Time>)>> {
+		let at = self.packets;
+		self.packets += 1;
+		for frame in header::split_superframe(data) {
+			match self.decode_frame(frame) {
+				Ok(Some(pic)) => self.queue.push_back(Queued { at, pts, pic }),
+				Ok(None) => {}
+				Err(e) => {
+					// Like the single-pass decoder, a failed packet shows none of
+					// its frames.
+					while self.queue.back().is_some_and(|q| q.at == at) {
+						self.queue.pop_back();
+					}
+					return Err(e);
+				}
+			}
+		}
+		Ok(self.emit(false))
+	}
+
+	fn decode_frame(&mut self, data: &[u8]) -> Result<Option<SlotPic>> {
 		let mut persistent = std::mem::take(&mut self.persistent);
 		let parsed = header::parse_uncompressed(data, &mut persistent, self, self.color);
 		let h = match parsed {
@@ -1123,12 +1422,10 @@ impl Vp9DecoderState {
 	}
 
 	/// The rest of [`Self::decode_frame`], once the sample type is known.
-	fn decode_samples<P: Px>(
-		&mut self,
-		data: &[u8],
-		h: FrameHeader,
-	) -> Result<Option<DecodedPicture>> {
+	fn decode_samples<P: Px>(&mut self, data: &[u8], h: FrameHeader) -> Result<Option<SlotPic>> {
 		let (ss_x, ss_y) = (usize::from(h.color.ss_x), usize::from(h.color.ss_y));
+		// Frame threading: one tile column (more are tile-threaded).
+		let frame_mode = self.threads > 1 && !self.row_pipeline && h.log2_tile_cols == 0;
 		let mi_cols = h.width.div_ceil(8) as usize;
 		let mi_rows = h.height.div_ceil(8) as usize;
 		let cells = mi_rows * mi_cols;
@@ -1147,18 +1444,25 @@ impl Vp9DecoderState {
 			&& !self.last_key_frame;
 
 		let mut refs: [Option<Arc<Picture<P>>>; 3] = [None, None, None];
+		let mut live_refs: [Option<Arc<FramePic<P>>>; 3] = [None, None, None];
 		let mut ref_scale = [RefScale::default(); 3];
 		if !h.intra_only_frame() {
 			for (i, slot) in h.ref_slot.iter().enumerate() {
 				let r = self.slots[*slot].as_ref().ok_or(corrupt("vp9: missing reference frame"))?;
-				let r = P::unwrap(r)
+				let r = P::unslot(r)
 					.filter(|r| r.bit_depth == h.color.bit_depth)
 					.ok_or(corrupt("vp9: reference frame has another bit depth"))?;
 				if (r.ss_x, r.ss_y) != (ss_x, ss_y) {
 					return Err(corrupt("vp9: reference frame has another chroma format"));
 				}
 				ref_scale[i] = RefScale::new(r.width, r.height, h.width, h.height);
-				refs[i] = Some(r.clone());
+				match r.done() {
+					Some(done) => refs[i] = Some(done.clone()),
+					// Read while it is reconstructed.
+					None if frame_mode => live_refs[i] = Some(r.clone()),
+					// The other decoding paths need the whole picture.
+					None => refs[i] = Some(r.wait_done().clone()),
+				}
 			}
 			// At least one reference must be usable; blocks that use an
 			// unusable one fail (libvpx `setup_frame_size_with_refs`).
@@ -1198,7 +1502,13 @@ impl Vp9DecoderState {
 			left_nz: [[0; 16]; 3],
 			above_partition: vec![0; mi_cols.next_multiple_of(8) + 8],
 			left_partition: [0; 8],
-			pic: Picture::new(P::pools(self).0, h.width, h.height, ss_x, ss_y, h.color.bit_depth),
+			// With frame threading the parse pass needs only the geometry;
+			// the reconstruction job allocates the samples.
+			pic: if frame_mode {
+				Picture::shell(h.width, h.height, ss_x, ss_y, h.color.bit_depth)
+			} else {
+				Picture::new(P::pools(self).0, h.width, h.height, ss_x, ss_y, h.color.bit_depth)
+			},
 			refs,
 			ref_scale,
 			bit_depth: h.color.bit_depth,
@@ -1207,12 +1517,24 @@ impl Vp9DecoderState {
 			lf_table: [[[0; 2]; 4]; 8],
 			coefs: vec![0; 32 * 32],
 			scratch: inter::Scratch::default(),
+			ft: FrameThreading {
+				pass: if frame_mode { Pass::Parse } else { Pass::Full },
+				log: Default::default(),
+				live_refs,
+			},
+			token_cache: Box::new([0; 1024]),
 			seg,
 			h,
 		};
 		fd.setup_segment_tables(&self.persistent);
 		let threads = self.threads.max(1);
-		if threads > 1 && (fd.h.log2_tile_cols > 0 || (self.row_pipeline && fd.h.filter_level != 0)) {
+		if frame_mode {
+			// Parse here; the reconstruction is submitted below.
+			fd.mi = refill(std::mem::take(&mut self.scratch.mi), cells, ModeInfo::default());
+			fd.decode_tiles(&data[end..])?;
+		} else if threads > 1
+			&& (fd.h.log2_tile_cols > 0 || (self.row_pipeline && fd.h.filter_level != 0))
+		{
 			// Tile columns on worker threads, loop filter here, row by row.
 			fd.decode_tiles_threaded(&data[end..], threads, P::pools(self).1)?;
 		} else {
@@ -1239,18 +1561,45 @@ impl Vp9DecoderState {
 			self.persistent.contexts[h.context_idx] = fd.fc.clone();
 		}
 
-		let FrameDecoder { mut pic, mi, lf_cells, cur_mvs, seg_map, seg, h, .. } = fd;
+		fd.pic.key_frame = fd.h.key_frame;
+		fd.pic.rgb = fd.h.color.color_space == 7;
+		let (pic, mi, cur_mvs, seg_map, seg_enabled, h) = if frame_mode {
+			let mi = std::mem::take(&mut fd.mi);
+			let cur_mvs = std::mem::take(&mut fd.cur_mvs);
+			let seg_map = std::mem::take(&mut fd.seg_map);
+			let h = fd.h.clone();
+			let seg_enabled = fd.seg.enabled;
+			// Frames that refresh no slot are only output: nobody reads them
+			// before they are complete.
+			let out = FramePic::pending(&fd.pic, h.refresh != 0);
+			let samples = P::pools(self).0.clone();
+			// At most `threads + 2` frames in flight (see `output_delay`).
+			while self.in_flight.len() >= threads + 2 {
+				if let Some(f) = self.in_flight.pop_front() {
+					help_until_done(self.pool.as_deref(), &f);
+					f.wait();
+				}
+			}
+			let pic = P::slot(Arc::clone(&out));
+			self.in_flight.push_back(pic.clone());
+			fd.ft.pass = Pass::Recon;
+			let pool = self.pool.get_or_insert_with(|| {
+				crate::codecs::threading::WorkerPool::new(frame_workers(threads), "vp9-frame")
+			});
+			pool.submit(move || ReconJob { fd, out, pool: samples }.run());
+			(pic, mi, cur_mvs, seg_map, seg_enabled, h)
+		} else {
+			let FrameDecoder { pic, mi, lf_cells, cur_mvs, seg_map, seg, h, .. } = fd;
+			self.scratch.lf_cells = lf_cells;
+			(P::slot(FramePic::complete(Arc::new(pic))), mi, cur_mvs, seg_map, seg.enabled, h)
+		};
 		self.scratch.mi = mi;
-		self.scratch.lf_cells = lf_cells;
-		pic.key_frame = h.key_frame;
-		pic.rgb = h.color.color_space == 7;
-		let pic = P::wrap(Arc::new(pic));
 		for (i, slot) in self.slots.iter_mut().enumerate() {
 			if h.refresh >> i & 1 == 1 {
 				*slot = Some(pic.clone());
 			}
 		}
-		if seg.enabled {
+		if seg_enabled {
 			self.seg_maps = [self.seg_maps[1].clone(), Arc::new(seg_map)];
 		}
 		// The motion vectors two frames back are no longer needed: reuse
@@ -1315,6 +1664,29 @@ impl<P: Px> FrameDecoder<P> {
 			}
 		}
 	}
+}
+
+/// Runs queued reconstruction jobs on the calling thread until `pic` is
+/// complete or no job is waiting (then the caller blocks as usual). With
+/// `threads - 1` workers, this makes the parsing thread the `threads`-th
+/// reconstruction thread whenever it is ahead.
+fn help_until_done(pool: Option<&crate::codecs::threading::WorkerPool>, pic: &SlotPic) {
+	if let Some(pool) = pool {
+		while !pic.is_done() && pool.help() {}
+	}
+}
+
+/// Reconstruction workers for `threads` frame threads:
+/// `RMP_VP9_FRAME_WORKERS` if set, else `threads - 1` (at least 1): the
+/// calling thread parses, and reconstructs too when it would otherwise wait
+/// ([`help_until_done`]).
+fn frame_workers(threads: usize) -> usize {
+	std::env::var("RMP_VP9_FRAME_WORKERS")
+		.ok()
+		.and_then(|v| v.trim().parse::<usize>().ok())
+		.filter(|&n| n > 0)
+		.unwrap_or(threads.saturating_sub(1).max(1))
+		.min(crate::codecs::threading::MAX_THREADS)
 }
 
 /// [`core::Decoder`] for `vp9`. Bad packets are handled by the error
@@ -1382,7 +1754,15 @@ impl core::Decoder for Vp9Decoder {
 		Ok(DecodeOut { value: frames })
 	}
 
-	fn flush(&self, _state: &mut State) -> Result<DecodeOut> {
-		Ok(DecodeOut { value: Vec::new() })
+	fn flush(&self, state: &mut State) -> Result<DecodeOut> {
+		let State::Video(video) = state else {
+			return Ok(DecodeOut { value: Vec::new() });
+		};
+		let CodecPrivate::Vp9(dec) = &mut video.private else {
+			return Ok(DecodeOut { value: Vec::new() });
+		};
+		// Pictures still in the frame-threading output delay.
+		let frames = dec.queued_frames(true)?;
+		Ok(DecodeOut { value: frames })
 	}
 }

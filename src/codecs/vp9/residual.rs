@@ -72,9 +72,15 @@ pub struct TokenCounts<'a> {
 /// dequantized); returns the end of block. `probs` are the block's
 /// `[band][context][node]` probabilities, `dq` its DC and AC quantizers,
 /// `cat6` the extra-bit probabilities of the largest token ([`cat6`]).
+///
+/// `token_cache` is scratch space (libvpx's uninitialized `token_cache`):
+/// the context of position `c` reads only the cache entries of its two
+/// scan neighbours, which come earlier in the scan and so were written for
+/// this block, so it needs no clearing between blocks.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_coefs(
 	r: &mut BoolDecoder,
+	token_cache: &mut [u8; 1024],
 	probs: &[[[u8; 3]; 6]; 6],
 	mut counts: Option<TokenCounts>,
 	coefs: &mut [i32],
@@ -87,7 +93,6 @@ pub fn decode_coefs(
 	let max_eob = 16usize << (tx_size << 1);
 	let band_of: &[u8] = if tx_size == 0 { &tables::COEFBAND_4X4 } else { &tables::COEFBAND_8X8PLUS };
 	let shift = u32::from(tx_size == 3);
-	let mut token_cache = [0u8; 1024];
 	let mut dqv = i32::from(dq[0]);
 	let mut c = 0usize;
 	let context = |cache: &[u8; 1024], c: usize| {
@@ -116,7 +121,7 @@ pub fn decode_coefs(
 			if c >= max_eob {
 				return c;
 			}
-			ctx = context(&token_cache, c);
+			ctx = context(token_cache, c);
 			band = usize::from(band_of[c]);
 			p = &probs[band][ctx];
 		}
@@ -158,7 +163,7 @@ pub fn decode_coefs(
 		coefs[pos] = if r.bit() { -v } else { v };
 		c += 1;
 		if c < max_eob {
-			ctx = context(&token_cache, c);
+			ctx = context(token_cache, c);
 		}
 		dqv = i32::from(dq[1]);
 	}

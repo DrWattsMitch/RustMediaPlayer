@@ -37,6 +37,8 @@ mod probs;
 pub mod range;
 mod residual;
 mod simd;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod simd256;
 mod tables;
 mod transform;
 

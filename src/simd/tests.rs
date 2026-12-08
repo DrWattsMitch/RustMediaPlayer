@@ -223,3 +223,123 @@ fn short_slices_panic_instead_of_reading_out_of_bounds() {
 		.is_err()
 	);
 }
+
+/// The 256-bit types against the 128-bit backend, which the tests above
+/// check against the model: a lane-wise or per-half method must equal the
+/// 128-bit method on each half; the cross-half ones (widening loads,
+/// `pack_u8`, halves) are checked against plain arrays.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[test]
+fn avx2_types_match_128_bit_halves() {
+	use super::avx2::{I16x16, I32x8, U8x32, transpose8x8x2};
+
+	#[target_feature(enable = "avx2")]
+	fn run(rng: &mut Rng) {
+		for _ in 0..ROUNDS {
+			let (a0, a1, b0, b1) = (rng.i16s(), rng.i16s(), rng.i16s(), rng.i16s());
+			let (al, ah, bl, bh) =
+				(I16x8::load(&a0), I16x8::load(&a1), I16x8::load(&b0), I16x8::load(&b1));
+			let (a, b) = (I16x16::from_halves(al, ah), I16x16::from_halves(bl, bh));
+			let n = (rng.next() % 18) as u32;
+			macro_rules! halves {
+				($v:expr, $l:expr, $h:expr, $what:expr) => {{
+					let v = $v;
+					assert_eq!(v.lo().to_array(), $l.to_array(), "{} (low half)", $what);
+					assert_eq!(v.hi().to_array(), $h.to_array(), "{} (high half)", $what);
+				}};
+			}
+			macro_rules! same2 {
+				($($m:ident),*) => {$(
+					halves!(a.$m(b), al.$m(bl), ah.$m(bh), stringify!($m));
+				)*};
+			}
+			same2!(
+				add,
+				sub,
+				saturating_add,
+				mul,
+				min,
+				max,
+				gt,
+				lt,
+				and,
+				or,
+				zip_lo,
+				zip_hi,
+				zip_lo32,
+				zip_hi32,
+				zip_lo64,
+				zip_hi64
+			);
+			halves!(a.abs(), al.abs(), ah.abs(), "abs");
+			halves!(a.not(), al.not(), ah.not(), "not");
+			halves!(a.shr(n), al.shr(n), ah.shr(n), "shr");
+			halves!(a.shl(n), al.shl(n), ah.shl(n), "shl");
+			halves!(a.clamp(b, a.max(b)), al.clamp(bl, al.max(bl)), ah.clamp(bh, ah.max(bh)), "clamp");
+			let m = a.gt(b);
+			halves!(m.select(a, b), al.gt(bl).select(al, bl), ah.gt(bh).select(ah, bh), "select");
+			assert_eq!(m.any(), al.gt(bl).any() || ah.gt(bh).any());
+			let (ml, mh) = (a.madd(b), (al.madd(bl), ah.madd(bh)));
+			halves!(ml, mh.0, mh.1, "madd");
+			let (c, d) = (a.madd(a), b.madd(a));
+			halves!(
+				c.pack_i16(d),
+				al.madd(al).pack_i16(bl.madd(al)),
+				ah.madd(ah).pack_i16(bh.madd(ah)),
+				"pack_i16"
+			);
+			halves!(c.shr(n), al.madd(al).shr(n), ah.madd(ah).shr(n), "i32 shr");
+			halves!(c.shl(n), al.madd(al).shl(n), ah.madd(ah).shl(n), "i32 shl");
+			halves!(c.add(d), al.madd(al).add(bl.madd(al)), ah.madd(ah).add(bh.madd(ah)), "i32 add");
+			// Cross-half operations.
+			assert_eq!(a.pack_u8(b).lo().to_array(), al.pack_u8(ah).to_array(), "pack_u8");
+			assert_eq!(a.pack_u8(b).hi().to_array(), bl.pack_u8(bh).to_array(), "pack_u8");
+			assert_eq!(a.pack_u8_16().to_array(), al.pack_u8(ah).to_array(), "pack_u8_16");
+			let mut arr = [0i16; 16];
+			a.store(&mut arr);
+			assert_eq!(I16x16::from_array(arr).to_array(), arr);
+			assert_eq!(I16x16::load(&arr).to_array(), arr);
+			let bytes: [u8; 32] =
+				std::array::from_fn(|i| if i < 16 { rng.u8s()[i] } else { (rng.next() >> 8) as u8 });
+			let wide = I16x16::load_u8(&bytes);
+			assert_eq!(wide.to_array(), std::array::from_fn(|i| i16::from(bytes[i])), "load_u8");
+			let u = U8x32::load(&bytes);
+			assert_eq!(u.lo().to_array()[..], bytes[..16]);
+			assert_eq!(u.hi().to_array()[..], bytes[16..]);
+			let v = U8x32::from_halves(u.hi(), u.lo());
+			let avg = u.avg(v);
+			let mut out = [0u8; 32];
+			avg.store(&mut out);
+			for i in 0..32 {
+				let other = bytes[(i + 16) % 32];
+				assert_eq!(out[i], ((u16::from(bytes[i]) + u16::from(other) + 1) >> 1) as u8, "avg");
+			}
+			let u16s: [u16; 16] = std::array::from_fn(|i| arr[i] as u16);
+			let mut back = [0u16; 16];
+			I16x16::load_u16(&u16s).store_u16(&mut back);
+			assert_eq!(back, u16s);
+			let _ = I32x8::from_halves(al.madd(bl), ah.madd(bh)).lo();
+		}
+		// The paired transpose is two 8x8 transposes.
+		let rows: [[i16; 16]; 8] = std::array::from_fn(|_| {
+			let (l, h) = (rng.i16s(), rng.i16s());
+			std::array::from_fn(|i| if i < 8 { l[i] } else { h[i - 8] })
+		});
+		let t = transpose8x8x2(rows.map(|r| I16x16::from_array(r)));
+		for (j, row) in t.iter().enumerate() {
+			let a = row.to_array();
+			for i in 0..8 {
+				assert_eq!(a[i], rows[i][j]);
+				assert_eq!(a[8 + i], rows[i][8 + j]);
+			}
+		}
+	}
+
+	if !std::arch::is_x86_feature_detected!("avx2") {
+		eprintln!("no AVX2: 256-bit conformance skipped");
+		return;
+	}
+	let mut rng = Rng(0xA5A5_0256);
+	// SAFETY: AVX2 was detected just above.
+	unsafe { run(&mut rng) }
+}

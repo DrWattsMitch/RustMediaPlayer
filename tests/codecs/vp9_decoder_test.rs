@@ -50,6 +50,11 @@ fn decode(name: &str) -> Vec<VideoFrame> {
 			frames.push(v);
 		}
 	}
+	// Frame threading holds the last pictures back until the flush.
+	for frame in decoder.flush(&mut state).unwrap().value {
+		let Frame::Video(v) = frame else { panic!("video expected") };
+		frames.push(v);
+	}
 	frames
 }
 
@@ -211,6 +216,8 @@ fn decode_with(name: &str, mut dec: Vp9DecoderState) -> Vec<Vec<u8>> {
 			out.extend(dec.decode_packet(&packet.data).unwrap().iter().map(|p| p.to_bytes()));
 		}
 	}
+	// Frame threading returns pictures `threads - 1` packets late.
+	out.extend(dec.drain().iter().map(|p| p.to_bytes()));
 	out
 }
 
@@ -268,6 +275,39 @@ fn tile_threading_fails_like_single_threaded_decoding_on_damage() {
 	}
 }
 
+/// Frame threading (one tile column, no row pipeline): every damaged
+/// packet fails in the same call as without threads, and the pictures,
+/// delayed but in order, are the same.
+#[test]
+fn frame_threading_fails_like_single_threaded_decoding_on_damage() {
+	for name in ["altref_176x144", "p2_420_10bit_176x144", "resize_420_176x144"] {
+		let mut demuxer = MkvDemuxer::new(memory(fixture(&format!("vp9/{name}.webm")))).unwrap();
+		let stream = demuxer.streams().by_kind(StreamKind::Video)[0].clone();
+		let packets: Vec<_> = crate::common::read_all(&mut demuxer)
+			.into_iter()
+			.filter(|p| p.stream_id == stream.id)
+			.collect();
+		for threads in [2, 3, 8] {
+			for cut in [3, 2] {
+				let mut serial = Vp9DecoderState::new();
+				let mut threaded = Vp9DecoderState::with_threads(threads);
+				let (mut a_out, mut b_out) = (Vec::new(), Vec::new());
+				for (i, p) in packets.iter().enumerate() {
+					let data =
+						if i % 5 == 3 { &p.data[..p.data.len() * (cut - 1) / cut] } else { &p.data[..] };
+					let a = serial.decode_packet(data);
+					let b = threaded.decode_packet(data);
+					assert_eq!(a.is_ok(), b.is_ok(), "{name} packet {i}, {threads} threads");
+					a_out.extend(a.unwrap_or_default().iter().map(|p| p.to_bytes()));
+					b_out.extend(b.unwrap_or_default().iter().map(|p| p.to_bytes()));
+				}
+				b_out.extend(threaded.drain().iter().map(|p| p.to_bytes()));
+				assert!(a_out == b_out, "{name}: {threads} threads, cut {cut}");
+			}
+		}
+	}
+}
+
 /// Shown frames are views into the decoder's reference pictures (no copy)
 /// and the planes are recycled once no slot or frame holds them.
 #[test]
@@ -318,7 +358,8 @@ mod error_policy {
 		(stream, packets)
 	}
 
-	/// The pictures each packet yields.
+	/// The pictures each packet yields, then those of the final flush (with
+	/// frame threading, pictures come out a fixed number of packets late).
 	fn run(
 		policy: ErrorPolicy,
 		stream: &rmp::core::Stream,
@@ -339,6 +380,16 @@ mod error_policy {
 					.collect(),
 			);
 		}
+		let flushed = decoder.flush(&mut state)?.value;
+		out.push(
+			flushed
+				.into_iter()
+				.map(|f| match f {
+					Frame::Video(v) => v,
+					_ => panic!("video expected"),
+				})
+				.collect(),
+		);
 		Ok(out)
 	}
 
@@ -361,22 +412,25 @@ mod error_policy {
 			let bad = 3;
 			let mut damaged: Vec<Packet> = packets.iter().chain(&packets).cloned().collect();
 			damaged[bad].data.truncate(3);
-			let out = run(ErrorPolicy::Conceal, &stream, &damaged).unwrap();
-			let last_good = clean[..bad].iter().flatten().last().unwrap().data();
-			for (i, frames) in out.iter().enumerate() {
-				if i < bad || i >= n {
-					let want = &clean[i % n];
-					assert_eq!(frames.len(), want.len(), "{name} packet {i}");
-					for (f, w) in frames.iter().zip(want) {
-						assert!(!f.corrupt, "{name} packet {i}");
-						assert!(f.data() == w.data(), "{name} packet {i} after resync");
-					}
+			let out: Vec<VideoFrame> =
+				run(ErrorPolicy::Conceal, &stream, &damaged).unwrap().into_iter().flatten().collect();
+			// The packets before the bad one, by timestamp (output can lag the
+			// packets that produced it).
+			let clean: Vec<VideoFrame> = clean.into_iter().flatten().collect();
+			let cut = damaged[bad].pts.unwrap();
+			let before = clean.iter().take_while(|f| f.pts.unwrap() < cut).count();
+			let last_good = clean[before - 1].data();
+			assert_eq!(out.len(), before + (n - bad) + clean.len(), "{name}");
+			for (i, f) in out.iter().enumerate() {
+				if i < before || i >= before + n - bad {
+					let want = &clean[if i < before { i } else { i - before - (n - bad) }];
+					assert!(!f.corrupt, "{name} frame {i}");
+					assert!(f.data() == want.data(), "{name} frame {i}");
 				} else {
 					// One repeat of the last good picture per lost packet.
-					let [f] = frames.as_slice() else { panic!("{name} packet {i}: one frame") };
-					assert!(f.corrupt && f.keyframe == Keyframe::NonKey, "{name} packet {i}");
-					assert_eq!(f.pts, damaged[i].pts);
-					assert!(f.data() == last_good, "{name} packet {i}: last good picture");
+					assert!(f.corrupt && f.keyframe == Keyframe::NonKey, "{name} frame {i}");
+					assert_eq!(f.pts, damaged[bad + i - before].pts);
+					assert!(f.data() == last_good, "{name} frame {i}: last good picture");
 				}
 			}
 			// Strict stops at the bad packet.

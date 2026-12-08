@@ -12,7 +12,9 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use super::decoder::{DecodedPicture, Picture, Plane, TilePool, Vp9DecoderState};
+use super::decoder::{
+	DecodedPicture, FramePic, Picture, Plane, SlotPic, TilePool, Vp9DecoderState,
+};
 use super::inter::{self, RefPlane, Scratch};
 use super::loopfilter::{self, Thresholds};
 use crate::core::VecPool;
@@ -58,10 +60,47 @@ pub trait Px: Copy + Default + Send + Sync + Debug + PartialEq + Into<i32> + 'st
 		shift: u32,
 	);
 
+	/// Two vertical segments one above the other: rows `y..y + 8` with
+	/// `t0`, rows `y + 8..y + 16` with `t1` (same filter length). They
+	/// touch disjoint rows, so this equals the two single calls; the 8-bit
+	/// type does both in one 256-bit pass when AVX2 is available.
+	#[allow(clippy::too_many_arguments)]
+	#[inline]
+	fn lf_vertical_dual(
+		plane: &mut Plane<Self>,
+		x: usize,
+		y: usize,
+		t0: &Thresholds,
+		t1: &Thresholds,
+		taps: u8,
+		shift: u32,
+	) {
+		Self::lf_vertical(plane, x, y, t0, taps, shift);
+		Self::lf_vertical(plane, x, y + 8, t1, taps, shift);
+	}
+	/// Two horizontal segments side by side: columns `x..x + 8` with `t0`,
+	/// `x + 8..x + 16` with `t1` (as [`Px::lf_vertical_dual`]).
+	#[allow(clippy::too_many_arguments)]
+	#[inline]
+	fn lf_horizontal_dual(
+		plane: &mut Plane<Self>,
+		x: usize,
+		y: usize,
+		t0: &Thresholds,
+		t1: &Thresholds,
+		taps: u8,
+		shift: u32,
+	) {
+		Self::lf_horizontal(plane, x, y, t0, taps, shift);
+		Self::lf_horizontal(plane, x + 8, y, t1, taps, shift);
+	}
+
 	/// The picture in the bit-depth-erased form kept in reference slots.
 	fn wrap(p: Arc<Picture<Self>>) -> DecodedPicture;
-	/// The picture, if it has this sample type.
-	fn unwrap(p: &DecodedPicture) -> Option<&Arc<Picture<Self>>>;
+	/// A reference-slot picture of this sample type.
+	fn slot(p: Arc<FramePic<Self>>) -> SlotPic;
+	/// The slot picture, if it has this sample type.
+	fn unslot(p: &SlotPic) -> Option<&Arc<FramePic<Self>>>;
 	/// The decoder's sample pools of this type: picture planes and tile
 	/// workspaces.
 	fn pools(s: &mut Vp9DecoderState) -> (&VecPool<Self>, &mut TilePool<Self>);
@@ -98,6 +137,14 @@ impl Px for u8 {
 		avg: bool,
 		max: i32,
 	) {
+		#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+		if w.is_multiple_of(16)
+			&& let Some(tok) = crate::simd::avx2()
+		{
+			return super::simd256::predict(
+				tok, scratch, src, dst, dst_stride, x, y, w, h, mv_row, mv_col, filter, avg,
+			);
+		}
 		if crate::simd::enabled() && (w == 4 || w.is_multiple_of(8)) {
 			super::simd::predict(scratch, src, dst, dst_stride, x, y, w, h, mv_row, mv_col, filter, avg);
 		} else {
@@ -132,13 +179,52 @@ impl Px for u8 {
 		}
 	}
 
+	#[inline]
+	fn lf_vertical_dual(
+		plane: &mut Plane<u8>,
+		x: usize,
+		y: usize,
+		t0: &Thresholds,
+		t1: &Thresholds,
+		taps: u8,
+		shift: u32,
+	) {
+		#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+		if let Some(tok) = crate::simd::avx2() {
+			return super::simd256::vertical_dual(tok, plane, x, y, t0, t1, taps);
+		}
+		Self::lf_vertical(plane, x, y, t0, taps, shift);
+		Self::lf_vertical(plane, x, y + 8, t1, taps, shift);
+	}
+
+	#[inline]
+	fn lf_horizontal_dual(
+		plane: &mut Plane<u8>,
+		x: usize,
+		y: usize,
+		t0: &Thresholds,
+		t1: &Thresholds,
+		taps: u8,
+		shift: u32,
+	) {
+		#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+		if let Some(tok) = crate::simd::avx2() {
+			return super::simd256::horizontal_dual(tok, plane, x, y, t0, t1, taps);
+		}
+		Self::lf_horizontal(plane, x, y, t0, taps, shift);
+		Self::lf_horizontal(plane, x + 8, y, t1, taps, shift);
+	}
+
 	fn wrap(p: Arc<Picture<u8>>) -> DecodedPicture {
 		DecodedPicture::Narrow(p)
 	}
-	fn unwrap(p: &DecodedPicture) -> Option<&Arc<Picture<u8>>> {
+	fn slot(p: Arc<FramePic<u8>>) -> SlotPic {
+		SlotPic::Narrow(p)
+	}
+	fn unslot(p: &SlotPic) -> Option<&Arc<FramePic<u8>>> {
 		match p {
-			DecodedPicture::Narrow(p) => Some(p),
-			DecodedPicture::Wide(_) => None,
+			SlotPic::Narrow(p) => Some(p),
+			SlotPic::Wide(_) => None,
 		}
 	}
 	fn pools(s: &mut Vp9DecoderState) -> (&VecPool<u8>, &mut TilePool<u8>) {
@@ -202,10 +288,13 @@ impl Px for u16 {
 	fn wrap(p: Arc<Picture<u16>>) -> DecodedPicture {
 		DecodedPicture::Wide(p)
 	}
-	fn unwrap(p: &DecodedPicture) -> Option<&Arc<Picture<u16>>> {
+	fn slot(p: Arc<FramePic<u16>>) -> SlotPic {
+		SlotPic::Wide(p)
+	}
+	fn unslot(p: &SlotPic) -> Option<&Arc<FramePic<u16>>> {
 		match p {
-			DecodedPicture::Wide(p) => Some(p),
-			DecodedPicture::Narrow(_) => None,
+			SlotPic::Wide(p) => Some(p),
+			SlotPic::Narrow(_) => None,
 		}
 	}
 	fn pools(s: &mut Vp9DecoderState) -> (&VecPool<u16>, &mut TilePool<u16>) {

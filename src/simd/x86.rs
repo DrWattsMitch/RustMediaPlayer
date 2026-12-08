@@ -40,7 +40,7 @@ fn blend(m: __m128i, a: __m128i, b: __m128i) -> __m128i {
 
 /// 16 lanes of `u8`.
 #[derive(Clone, Copy)]
-pub struct U8x16(__m128i);
+pub struct U8x16(pub(super) __m128i);
 
 impl U8x16 {
 	#[inline(always)]
@@ -150,7 +150,7 @@ impl U8x16 {
 
 /// 8 lanes of `i16`.
 #[derive(Clone, Copy)]
-pub struct I16x8(__m128i);
+pub struct I16x8(pub(super) __m128i);
 
 impl I16x8 {
 	#[inline(always)]
@@ -391,7 +391,7 @@ impl I16x8 {
 
 /// 4 lanes of `i32`.
 #[derive(Clone, Copy)]
-pub struct I32x4(__m128i);
+pub struct I32x4(pub(super) __m128i);
 
 impl I32x4 {
 	#[inline(always)]

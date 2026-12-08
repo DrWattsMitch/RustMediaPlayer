@@ -118,6 +118,9 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 /// the earliest unfinished job is always running.
 pub struct WorkerPool {
 	sender: Mutex<Option<Sender<Job>>>,
+	/// The queue the workers take jobs from ([`WorkerPool::help`] takes from
+	/// it too).
+	queue: Arc<Mutex<mpsc::Receiver<Job>>>,
 	workers: Mutex<Vec<JoinHandle<()>>>,
 	size: usize,
 }
@@ -162,11 +165,29 @@ impl WorkerPool {
 			})
 			.collect::<Vec<_>>();
 		let size = workers.len();
-		Arc::new(Self { sender: Mutex::new(Some(tx)), workers: Mutex::new(workers), size })
+		Arc::new(Self { sender: Mutex::new(Some(tx)), queue: rx, workers: Mutex::new(workers), size })
 	}
 
 	pub fn size(&self) -> usize {
 		self.size
+	}
+
+	/// Runs the oldest queued job on the calling thread, if there is one
+	/// (a thread that would otherwise block on a job's result can help
+	/// instead). Returns whether a job ran. The no-deadlock rule above still
+	/// holds: every job older than the one taken has been taken already.
+	pub fn help(&self) -> bool {
+		let job = {
+			let Ok(queue) = self.queue.try_lock() else { return false };
+			queue.try_recv()
+		};
+		match job {
+			Ok(job) => {
+				let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+				true
+			}
+			Err(_) => false,
+		}
 	}
 
 	/// Queues a job. Runs it on the calling thread if the pool has no

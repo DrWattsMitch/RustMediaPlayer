@@ -59,6 +59,10 @@ mod x86;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub use x86::{F32x4, I16x8, I32x4, U8x16};
 
+/// 256-bit vectors, usable only inside [`avx2_kernel!`](crate::avx2_kernel).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub mod avx2;
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
 mod neon;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
@@ -188,6 +192,22 @@ pub fn set_level(wanted: Level) -> Level {
 	level
 }
 
+/// Proof that the CPU has AVX2: the argument every
+/// [`avx2_kernel!`](crate::avx2_kernel) entry point takes. Only [`avx2`]
+/// makes one, and only when [`level`] is [`Level::Avx2`], which it reports
+/// only after run-time detection.
+#[derive(Debug, Clone, Copy)]
+pub struct Avx2 {
+	_private: (),
+}
+
+/// An [`Avx2`] token if the 256-bit kernels are to be used (the level is
+/// [`Level::Avx2`]); always `None` off x86_64.
+#[inline]
+pub fn avx2() -> Option<Avx2> {
+	(level() == Level::Avx2).then_some(Avx2 { _private: () })
+}
+
 /// Transposes an 8x8 block of 16-bit lanes (row `i` lane `j` becomes row
 /// `j` lane `i`).
 #[inline(always)]
@@ -267,6 +287,32 @@ macro_rules! multiversion {
 				}
 			}
 			body($($arg),*)
+		}
+	};
+}
+
+/// Defines a kernel that runs with AVX2 enabled and may use the 256-bit
+/// types of [`simd::avx2`](crate::simd::avx2). The generated function takes
+/// an [`Avx2`] token as its first argument, which proves the CPU has the
+/// feature; the body is compiled as a `#[target_feature(enable = "avx2")]`
+/// function, so it (and every `#[target_feature(enable = "avx2")]` helper it
+/// calls) can use the 256-bit methods without `unsafe`. Arguments must be
+/// plain identifiers. x86_64 only.
+#[macro_export]
+macro_rules! avx2_kernel {
+	(
+		$(#[$meta:meta])*
+		$vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block
+	) => {
+		$(#[$meta])*
+		#[inline]
+		#[allow(unsafe_code, clippy::too_many_arguments)]
+		$vis fn $name(_token: $crate::simd::Avx2, $($arg: $ty),*) $(-> $ret)? {
+			#[target_feature(enable = "avx2")]
+			fn body($($arg: $ty),*) $(-> $ret)? $body
+			// SAFETY: an `Avx2` token exists only once `level()` reported
+			// AVX2, i.e. after `is_x86_feature_detected!("avx2")`.
+			unsafe { body($($arg),*) }
 		}
 	};
 }

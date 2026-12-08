@@ -1,4 +1,4 @@
-# Threading: H.264 and HEVC frames, HEVC WPP rows, VP9 tiles/rows, transcode pipeline
+# Threading: H.264, HEVC and VP9 frames, HEVC WPP rows, VP9 tiles/rows, transcode pipeline
 
 RMP decodes on several threads in four places. Every one of them is
 safe Rust (`std::thread`, `std::thread::scope`, `mpsc` channels, `Arc`,
@@ -13,7 +13,7 @@ thread counts too, through the muxer's DTS interleaving queue.
 | --- | --- | --- |
 | H.264 decoder | frame threading: picture N+1 waits only for the reference rows it reads (`pthread_frame.c`, `ff_thread_await_progress`) | `codecs/h264/decoder.rs`, `dpb.rs` (`PicData`) |
 | HEVC decoder | frame threading with per-CTB-row progress, plus optional WPP row threading from the entry points (`hevc_refs.c` / `pthread_frame.c`; `hls_decode_entry_wpp`) | `codecs/hevc/decoder.rs`, `picture.rs` (`RefPic`), `filter.rs` (`advance`), `wpp.rs` |
-| VP9 decoder | tile-column threading, with the loop filter running one superblock row behind (`vp9.c: decode_tiles_mt` + `loopfilter_proc`) | `codecs/vp9/tile_threads.rs` |
+| VP9 decoder | frame threading for one-tile-column frames: entropy decoding on the calling thread, reconstruction on workers, picture N+1 waiting only for the reference rows it reads (`vp9.c` two-pass mode + `pthread_frame.c`); tile-column threading otherwise, with the loop filter one superblock row behind (`decode_tiles_mt` + `loopfilter_proc`) | `codecs/vp9/frame_threads.rs`, `codecs/vp9/tile_threads.rs` |
 | `transcode` / CLI | demux, decode and encode+mux on separate threads (FFmpeg 7's threaded `ffmpeg`), DTS-interleaved muxing (`av_interleaved_write_frame`) | `transcode.rs` (`run_pipelined`), `container/interleave.rs`, `io/output.rs` |
 | shared | `Progress`, `WorkerPool`, thread-count defaults | `codecs/threading.rs` |
 
@@ -162,12 +162,75 @@ them off) and `RMP_HEVC_FRAMES=f` overrides the pictures in flight.
   adaptation. The order doesn't matter.
 * The loop filter receives a 4-byte `LfCell` per 8x8 cell instead of the
   whole `ModeInfo`, which shrinks the per-row hand-over.
-* **Single-tile-column frames stay serial by default.** The decode | filter
-  pipeline works (`Vp9DecoderState::with_row_pipeline(true)`, covered by
-  the tests). But the loop filter is only ~20% of the work, and the row
-  hand-over cost about as much, so it measured break-even. FFmpeg's speed-up
-  on such streams comes from VP9 *frame* threading. RMP doesn't have that
-  yet, and it's the natural next step.
+* **Single-tile-column frames are frame-threaded** (next section). The
+  decode | filter row pipeline still exists
+  (`Vp9DecoderState::with_row_pipeline(true)`, covered by the tests), but
+  it measured break-even (the loop filter is only ~20% of the work and the
+  row hand-over cost about as much), so it is off by default.
+
+## VP9 frame threading
+
+Frames with one tile column, when `threads > 1` (and the row pipeline is
+off), are decoded in two passes (`frame_threads.rs`):
+
+1. **Parse**, on the calling thread, in decode order: headers, every
+   block's mode info and coefficient tokens, backward adaptation, slot
+   updates. Nothing in VP9's entropy decoding reads pixels, so this is the
+   single-pass decoder with the pixel work left out. Each block's position
+   and mode info, and per transform block its end of block and its
+   coefficients in scan order, go into a `BlockLog`. The picture's samples
+   aren't even allocated here.
+2. **Reconstruction**, a `WorkerPool` job: prediction, inverse transforms
+   and the loop filter, replaying the log superblock row by superblock row
+   in the same order, with the same code (`FrameDecoder::recon_sb_row`).
+
+So frame N + 1 is parsed while frame N is reconstructed, and frame
+N + 1's reconstruction starts as soon as the reference rows it reads
+exist. This is FFmpeg's two-pass mode (which FFmpeg uses only when
+backward adaptation forces it); RMP uses it for every frame because it
+keeps errors synchronous (below).
+
+* **Progress = filtered superblock rows.** Row `k` is loop-filtered once
+  row `k + 1` is reconstructed (intra prediction of `k + 1` reads `k`
+  unfiltered, as in the serial decoder). Then every row of `k` except the
+  bottom 7 of each plane is final (the 16-wide filter of the next row's
+  top edge changes up to 7 rows above it), is copied into `FramePic::live`
+  (an `RwLock`), and the progress is raised.
+* **Readers wait for what they read.** Motion compensation computes the
+  bottom row of each part's 8-tap window (clamped to the plane, as edge
+  extension does), waits for it and reads the live rows under a read lock.
+  Scaled references wait for the whole picture. Finished pictures are read
+  lock-free from a `OnceLock`. Frames that refresh no slot publish nothing.
+* **Threads.** `threads - 1` workers reconstruct
+  (`RMP_VP9_FRAME_WORKERS` overrides). The calling thread parses, and when
+  it would block (on the output queue or the in-flight limit) it runs
+  queued reconstructions itself (`WorkerPool::help`, which takes the
+  oldest queued job, so the no-deadlock argument still holds).
+* **Output delay: `threads + 1` packets**, two more than FFmpeg's
+  `threads - 1`, and at most `threads + 2` frames in flight. Parsing is one
+  serial chain, and a key frame or an alt-ref parses for as long as ten
+  ordinary frames (on the 1080p clip below: 93 ms and 48 ms, against
+  1.8 ms). With a backlog the workers stay busy meanwhile. On that clip at
+  2 threads, delays (and in-flight limits) of `threads - 1` (`threads`),
+  `threads` (`threads + 1`) and `threads + 1` (`threads + 2`) measured
+  0.91, 0.83 and 0.79 s. The delay is fixed, so which call returns a picture
+  depends only on the thread count. `Vp9DecoderState::drain` (and the
+  `Decoder` trait's `flush`) return the rest at the end of the stream.
+* **Errors stay synchronous.** Every error comes from the parse pass (the
+  reference checks of motion compensation are made there too), so a
+  damaged packet fails in the very call that passes it, as without threads,
+  and the reconstruction cannot fail. Under the `Conceal` policy, the
+  queued pictures are returned before the concealed one, so concealment
+  repeats the same picture as without threads.
+  `frame_threading_fails_like_single_threaded_decoding_on_damage` checks
+  this at 2, 3 and 8 threads.
+* **Cost.** The two passes add about 20% CPU on the 1080p clip (1.05 s →
+  0.52 s parse + 0.71 s reconstruction): the log, the replay, and the copy
+  of every published row.
+* **Bit-exact**: the fixture suite (10/12 bits, 4:4:4, resizing with
+  scaled references, lossless, error resilience, hidden alt-refs) at 2, 3
+  and 8 threads, and the benchmark clips at 1, 2, 3 and 8 threads against
+  FFmpeg.
 
 ## Transcode pipeline
 
@@ -227,6 +290,9 @@ interleaved runs, wall-clock; "cpu" is the total CPU time.
 | VP9, 4 tile columns | 0.708 s | 0.444 s | **0.306 s** | **2.31x** | 0.399 s | 0.283 s | 0.248 s | 1.61x | 1.23x slower |
 | VP9, 1 tile column | 0.685 s | 0.681 s | 0.675 s | 1.0x | 0.391 s | 0.277 s | 0.242 s | 1.62x (frame threads) | 2.79x slower |
 
+(These aarch64 numbers predate VP9 frame threading, and haven't been
+re-measured on that machine yet; see the x86 table below for the change.)
+
 Transcodes on the same machine:
 
 | Job | 1T | 4T | Notes |
@@ -243,6 +309,19 @@ Transcodes on the same machine:
 | H.264 Baseline | 2.40 → 1.75 s | 1.37x | 0.89 → 0.64 s | 1.39x |
 | VP9, 4 tiles | 1.99 → 1.28 s | 1.56x | 1.13 → 0.85 s | 1.32x |
 | VP9, 1 tile | 1.80 → 1.85 s | 1.0x | 1.11 → 0.80 s | 1.40x |
+
+**VP9 frame threading and 256-bit kernels, same kind of VM (2 vCPUs, AVX2),
+FFmpeg 6.1.1.** Interleaved runs, best of 5; the VM is noisy (±10%).
+"Before" is the build without frame threading and 256-bit kernels.
+1080p: `testsrc2` + noise, 4 Mb/s, one tile column, 120 frames. 720p:
+`mandelbrot`, 3 Mb/s, 120 frames. The 4-tile stream uses tile threading,
+as before (only the 256-bit kernels changed).
+
+| Stream | before 1T → 2T | now 1T → 2T | speed-up | FFmpeg 1T → 2T | RMP/FFmpeg at 2T, before → now |
+| --- | --- | --- | --- | --- | --- |
+| VP9 1080p, 1 tile | 1.17 → 1.22 s | 1.09 → **0.79 s** | 1.38x | 0.86 → 0.64 s | 1.92x → **1.24x** |
+| VP9 720p, 1 tile | 0.61 → 0.63 s | 0.56 → **0.31 s** | 1.80x | 0.37 → 0.27 s | 2.36x → **1.18x** |
+| VP9 1080p, 4 tiles | 1.15 → 0.76 s | 1.07 → **0.70 s** | 1.53x | 0.82 → 0.61 s | 1.25x → **1.15x** |
 
 **HEVC, x86-64 cloud VM, 2 vCPUs, AVX2, FFmpeg 6.1.1.** 1080p30 `testsrc2`
 + noise, x265 medium CRF 26 (B-pyramid, WPP), decode to null, best of 5.
@@ -302,8 +381,13 @@ by 15% (inter) to 50% (intra only) with two row threads.
 * **Single-thread speed is still the main gap** (1.8–2.2x for H.264, ~1.8x
   for VP9). Threading doesn't change that. It's SIMD and entropy-decoding
   work (see `docs/SIMD.md`).
-* **VP9 without tiles needs frame threading** to scale. That's the
-  remaining gap against FFmpeg in this table.
+* **VP9 without tiles now scales with frame threading** (table above):
+  1.4–1.8x at 2 threads, where it used to stay at 1.0x. FFmpeg's frame
+  threads decode whole frames, so its parse of frame N + 1 overlaps the
+  parse of N. RMP's parse is one serial chain (that is what keeps errors
+  synchronous), which is why RMP gains less on the 1080p clip, whose
+  alt-refs are expensive to parse. The two-pass overhead (~20% CPU) is
+  the other part of the remaining gap.
 * **HEVC scales like FFmpeg** on 2 vCPUs and on 14 Apple-silicon cores.
   What is left is the single-thread gap (1.6–2.2x for 8-bit; 10-bit is
   level with FFmpeg 9 on the Mac), see `docs/HEVC_AV1_HEAAC_AC3.md`.

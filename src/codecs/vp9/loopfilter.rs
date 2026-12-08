@@ -195,6 +195,20 @@ pub(super) fn horizontal_scalar<P: Px>(
 	}
 }
 
+/// Filter length at column `k` of a row's `[16, 8, 4]` masks (0: none).
+#[inline]
+fn taps_at(m: &[u32; 3], k: usize) -> u8 {
+	if m[0] >> k & 1 == 1 {
+		16
+	} else if m[1] >> k & 1 == 1 {
+		8
+	} else if m[2] >> k & 1 == 1 {
+		4
+	} else {
+		0
+	}
+}
+
 /// Filters one plane of the superblock at (`mi_row`, `mi_col`).
 #[allow(clippy::too_many_arguments)]
 pub fn filter_superblock<P: Px>(
@@ -216,6 +230,7 @@ pub fn filter_superblock<P: Px>(
 	let mut mask_4 = [0u32; 8];
 	let mut mask_4_int = [0u32; 8];
 	let mut lfl = [0u8; 64];
+	let mut vmask = [[0u32; 3]; 8];
 	let x_base = (mi_col * 8) >> ss_x;
 	let y_base = (mi_row * 8) >> ss_y;
 
@@ -289,27 +304,49 @@ pub fn filter_superblock<P: Px>(
 		}
 		// No filtering on the picture's left edge.
 		let border = if mi_col == 0 { !1u32 } else { !0 };
-		let (m16c, m8c, m4c) = (m16c & border, m8c & border, m4c & border);
+		vmask[r] = [m16c & border, m8c & border, m4c & border];
+		r += row_step;
+	}
+
+	// Vertical edges. Each touches only its own 8 pixel rows, so the
+	// edges of two consecutive rows of cells are independent: they are
+	// filtered together, 16 rows at a time, wherever both have the same
+	// filter length at the same column. Left to right within a row, as in
+	// libvpx (`filter_selectively_vert_row2`).
+	let mut r = 0;
+	while r < 8 && mi_row + r < mi_rows {
+		let r2 = r + row_step;
+		let pair = r2 < 8 && mi_row + r2 < mi_rows;
+		let (va, ia) = (vmask[r], mask_4_int[r]);
+		let (vb, ib) = if pair { (vmask[r2], mask_4_int[r2]) } else { ([0; 3], 0) };
 		let y = y_base + (r >> ss_y) * 8;
-		let all = m16c | m8c | m4c | mask_4_int[r];
+		let all = va[0] | va[1] | va[2] | ia | vb[0] | vb[1] | vb[2] | ib;
 		for k in 0..8 {
 			if all >> k == 0 {
 				break;
 			}
-			let t = &thr[usize::from(lfl[(r << 3) + k])];
+			let ta = &thr[usize::from(lfl[(r << 3) + k])];
+			let tb = &thr[usize::from(lfl[(r2.min(7) << 3) + k])];
 			let x = x_base + 8 * k;
-			if m16c >> k & 1 == 1 {
-				P::lf_vertical(plane, x, y, t, 16, shift);
-			} else if m8c >> k & 1 == 1 {
-				P::lf_vertical(plane, x, y, t, 8, shift);
-			} else if m4c >> k & 1 == 1 {
-				P::lf_vertical(plane, x, y, t, 4, shift);
+			let (na, nb) = (taps_at(&va, k), taps_at(&vb, k));
+			if na != 0 && na == nb {
+				P::lf_vertical_dual(plane, x, y, ta, tb, na, shift);
+			} else {
+				if na != 0 {
+					P::lf_vertical(plane, x, y, ta, na, shift);
+				}
+				if nb != 0 {
+					P::lf_vertical(plane, x, y + 8, tb, nb, shift);
+				}
 			}
-			if mask_4_int[r] >> k & 1 == 1 {
-				P::lf_vertical(plane, x + 4, y, t, 4, shift);
+			match (ia >> k & 1 == 1, ib >> k & 1 == 1) {
+				(true, true) => P::lf_vertical_dual(plane, x + 4, y, ta, tb, 4, shift),
+				(true, false) => P::lf_vertical(plane, x + 4, y, ta, 4, shift),
+				(false, true) => P::lf_vertical(plane, x + 4, y + 8, tb, 4, shift),
+				(false, false) => {}
 			}
 		}
-		r += row_step;
+		r = if pair { r2 + row_step } else { r2 };
 	}
 
 	let mut r = 0;
@@ -319,21 +356,36 @@ pub fn filter_superblock<P: Px>(
 		let (m16, m8, m4) =
 			if mi_row + r == 0 { (0, 0, 0) } else { (mask_16[r], mask_8[r], mask_4[r]) };
 		let y = y_base + (r >> ss_y) * 8;
-		for k in 0..8 {
-			if (m16 | m8 | m4 | int) >> k == 0 {
-				break;
-			}
+		let masks = [m16, m8, m4];
+		let all = m16 | m8 | m4 | int;
+		// Horizontal edges at one `y` touch disjoint columns: two adjacent
+		// segments with the same filter length go together, 16 columns at a
+		// time (libvpx `filter_selectively_horiz`). The inner 4-tap edges at
+		// `y + 4` touch only their own columns too.
+		let mut k = 0;
+		while k < 8 && all >> k != 0 {
 			let t = &thr[usize::from(lfl[(r << 3) + k])];
 			let x = x_base + 8 * k;
-			if m16 >> k & 1 == 1 {
-				P::lf_horizontal(plane, x, y, t, 16, shift);
-			} else if m8 >> k & 1 == 1 {
-				P::lf_horizontal(plane, x, y, t, 8, shift);
-			} else if m4 >> k & 1 == 1 {
-				P::lf_horizontal(plane, x, y, t, 4, shift);
-			}
-			if int >> k & 1 == 1 {
-				P::lf_horizontal(plane, x, y + 4, t, 4, shift);
+			let n = taps_at(&masks, k);
+			let n2 = if k < 7 { taps_at(&masks, k + 1) } else { 0 };
+			if n != 0 && n == n2 {
+				let t2 = &thr[usize::from(lfl[(r << 3) + k + 1])];
+				P::lf_horizontal_dual(plane, x, y, t, t2, n, shift);
+				match (int >> k & 1 == 1, int >> (k + 1) & 1 == 1) {
+					(true, true) => P::lf_horizontal_dual(plane, x, y + 4, t, t2, 4, shift),
+					(true, false) => P::lf_horizontal(plane, x, y + 4, t, 4, shift),
+					(false, true) => P::lf_horizontal(plane, x + 8, y + 4, t2, 4, shift),
+					(false, false) => {}
+				}
+				k += 2;
+			} else {
+				if n != 0 {
+					P::lf_horizontal(plane, x, y, t, n, shift);
+				}
+				if int >> k & 1 == 1 {
+					P::lf_horizontal(plane, x, y + 4, t, 4, shift);
+				}
+				k += 1;
 			}
 		}
 		r += row_step;

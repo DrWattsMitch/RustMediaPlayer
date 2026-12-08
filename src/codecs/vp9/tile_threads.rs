@@ -233,6 +233,8 @@ impl<P: Px> FrameDecoder<P> {
 			lf_table: self.lf_table,
 			coefs,
 			scratch: ws.scratch.unwrap_or_default(),
+			ft: Default::default(),
+			token_cache: Box::new([0; 1024]),
 		}
 	}
 

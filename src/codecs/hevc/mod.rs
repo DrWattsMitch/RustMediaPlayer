@@ -39,6 +39,8 @@ mod mc;
 mod picture;
 pub mod ps;
 mod simd;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod simd256;
 pub mod slice;
 mod tables;
 mod transform;

@@ -51,6 +51,20 @@ pub fn interpolate(
 	}
 	let (x, y) = clamp_position(plane, x, y, w, h, if chroma { 4 } else { 8 });
 	let base = plane.idx(x, y);
+	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+	if w.is_multiple_of(16)
+		&& let Some(tok) = crate::simd::avx2()
+	{
+		let (d, s) = (&plane.data[..], plane.stride);
+		let (fxv, fyv) = (fx != 0, fy != 0);
+		return if chroma {
+			let (fh, fv) = (CHROMA_FILTER[fx], CHROMA_FILTER[fy]);
+			super::simd256::interp_chroma(tok, d, s, base, &fh, &fv, fxv, fyv, w, h, bit_depth, out, tmp)
+		} else {
+			let (fh, fv) = (LUMA_FILTER[fx], LUMA_FILTER[fy]);
+			super::simd256::interp_luma(tok, d, s, base, &fh, &fv, fxv, fyv, w, h, bit_depth, out, tmp)
+		};
+	}
 	if chroma {
 		let (fh, fv) = (CHROMA_FILTER[fx], CHROMA_FILTER[fy]);
 		super::simd::interp_chroma(
@@ -116,6 +130,14 @@ pub fn put_uni(
 	bit_depth: u32,
 	wp: Option<(Wp, u32)>,
 ) {
+	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+	if wp.is_none()
+		&& w.is_multiple_of(16)
+		&& let Some(tok) = crate::simd::avx2()
+	{
+		let s = dst.stride;
+		return super::simd256::put_uni(tok, &mut dst.data, s, at, src, w, h, bit_depth);
+	}
 	if wp.is_none() && w.is_multiple_of(4) && crate::simd::enabled() {
 		let s = dst.stride;
 		super::simd::put_uni(&mut dst.data, s, at, src, w, h, bit_depth);
@@ -137,6 +159,14 @@ pub fn put_bi(
 	bit_depth: u32,
 	wp: Option<(Wp, Wp, u32)>,
 ) {
+	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+	if wp.is_none()
+		&& w.is_multiple_of(16)
+		&& let Some(tok) = crate::simd::avx2()
+	{
+		let s = dst.stride;
+		return super::simd256::put_bi(tok, &mut dst.data, s, at, a, b, w, h, bit_depth);
+	}
 	if wp.is_none() && w.is_multiple_of(4) && crate::simd::enabled() {
 		let s = dst.stride;
 		super::simd::put_bi(&mut dst.data, s, at, a, b, w, h, bit_depth);

@@ -109,46 +109,81 @@ impl PicState {
 		}
 	}
 
-	/// Luma edges of one direction, two 4-line segments at a time.
+	/// Luma edges of one direction, two 4-line segments at a time, or four
+	/// (two edges 8 samples apart along the edge direction) with AVX2. HEVC
+	/// luma edges 8 samples apart never share a sample (each reads 4 and
+	/// writes at most 3 on either side), so any grouping gives the same
+	/// result.
 	fn deblock_luma_simd(&mut self, dir: usize, max: i32, y0: usize, h: usize) {
 		let w = self.sps.width as usize;
-		let bd = self.sps.bit_depth;
-		let s = self.planes[0].stride;
 		let (xs, ys) = if dir == 0 { (8, 0) } else { (0, 8) };
-		for y in (ys.max(y0)..h).step_by(8) {
-			for x in (xs..w).step_by(8) {
-				let mut beta = [0; 2];
-				let mut tc = [0; 2];
-				let mut no_p = [false; 2];
-				let mut no_q = [false; 2];
-				for j in 0..2 {
-					// Segment j: 4 lines along the edge.
-					let (sx, sy) = if dir == 0 { (x, y + 4 * j) } else { (x + 4 * j, y) };
-					let i4 = (sy >> 2) * self.w4 + (sx >> 2);
-					let bs = i32::from(if dir == 0 { self.bs_v[i4] } else { self.bs_h[i4] });
-					if bs == 0 {
-						continue;
+		#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+		let tok = crate::simd::avx2();
+		#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+		let tok: Option<()> = None;
+		let mut y = ys.max(y0);
+		while y < h {
+			// With AVX2, vertical edges take rows `y..y + 16` at once.
+			let rows16 = dir == 0 && tok.is_some() && y + 8 < h;
+			let mut x = xs;
+			while x < w {
+				// ... and horizontal edges columns `x..x + 16`.
+				let cols16 = dir == 1 && tok.is_some() && x + 8 < w;
+				if rows16 || cols16 {
+					#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+					if let Some(tok) = tok {
+						let p: [_; 4] = std::array::from_fn(|j| self.luma_segment(dir, x, y, j));
+						if p.iter().any(|p| p.1 != 0) {
+							let (beta, tc) = (p.map(|p| p.0), p.map(|p| p.1));
+							let (no_p, no_q) = (p.map(|p| p.2), p.map(|p| p.3));
+							let plane = &mut self.planes[0];
+							let (at, s) = (plane.idx(x as isize, y as isize), plane.stride);
+							let d = &mut plane.data;
+							if dir == 0 {
+								super::simd256::deblock_luma_v(tok, d, s, at, beta, tc, no_p, no_q, max);
+							} else {
+								super::simd256::deblock_luma_h(tok, d, s, at, beta, tc, no_p, no_q, max);
+							}
+						}
 					}
-					let (xp, yp) = if dir == 0 { (sx - 1, sy) } else { (sx, sy - 1) };
-					let qp = (self.qp_at(xp, yp) + self.qp_at(sx, sy) + 1) >> 1;
-					let sl = self.slice_at(sx, sy);
-					beta[j] = BETA_TABLE[(qp + sl.beta_offset).clamp(0, 51) as usize] << (bd - 8);
-					tc[j] = TC_TABLE[(qp + 2 * (bs - 1) + sl.tc_offset).clamp(0, 53) as usize] << (bd - 8);
-					no_p[j] = self.nf(xp, yp);
-					no_q[j] = self.nf(sx, sy);
-				}
-				if tc == [0, 0] {
-					continue;
-				}
-				let plane = &mut self.planes[0];
-				let at = plane.idx(x as isize, y as isize);
-				if dir == 0 {
-					super::simd::deblock_luma_v(&mut plane.data, s, at, beta, tc, no_p, no_q, max);
 				} else {
-					super::simd::deblock_luma_h(&mut plane.data, s, at, beta, tc, no_p, no_q, max);
+					let p: [_; 2] = std::array::from_fn(|j| self.luma_segment(dir, x, y, j));
+					if p.iter().any(|p| p.1 != 0) {
+						let (beta, tc) = (p.map(|p| p.0), p.map(|p| p.1));
+						let (no_p, no_q) = (p.map(|p| p.2), p.map(|p| p.3));
+						let plane = &mut self.planes[0];
+						let (at, s) = (plane.idx(x as isize, y as isize), plane.stride);
+						if dir == 0 {
+							super::simd::deblock_luma_v(&mut plane.data, s, at, beta, tc, no_p, no_q, max);
+						} else {
+							super::simd::deblock_luma_h(&mut plane.data, s, at, beta, tc, no_p, no_q, max);
+						}
+					}
 				}
+				x += if cols16 { 16 } else { 8 };
 			}
+			y += if rows16 { 16 } else { 8 };
 		}
+	}
+
+	/// Parameters `(beta, tc, no_p, no_q)` of the 4-line luma segment `j`
+	/// along the edge at (`x`, `y`) of direction `dir`; `tc` is 0 when the
+	/// segment is not filtered.
+	#[inline]
+	fn luma_segment(&self, dir: usize, x: usize, y: usize, j: usize) -> (i32, i32, bool, bool) {
+		let bd = self.sps.bit_depth;
+		let (sx, sy) = if dir == 0 { (x, y + 4 * j) } else { (x + 4 * j, y) };
+		let i4 = (sy >> 2) * self.w4 + (sx >> 2);
+		let bs = i32::from(if dir == 0 { self.bs_v[i4] } else { self.bs_h[i4] });
+		if bs == 0 {
+			return (0, 0, false, false);
+		}
+		let (xp, yp) = if dir == 0 { (sx - 1, sy) } else { (sx, sy - 1) };
+		let qp = (self.qp_at(xp, yp) + self.qp_at(sx, sy) + 1) >> 1;
+		let sl = self.slice_at(sx, sy);
+		let beta = BETA_TABLE[(qp + sl.beta_offset).clamp(0, 51) as usize] << (bd - 8);
+		let tc = TC_TABLE[(qp + 2 * (bs - 1) + sl.tc_offset).clamp(0, 53) as usize] << (bd - 8);
+		(beta, tc, self.nf(xp, yp), self.nf(sx, sy))
 	}
 
 	/// Applies SAO to CTB row `r`. Rows above must have been done already,
