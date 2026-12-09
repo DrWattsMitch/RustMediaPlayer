@@ -7,6 +7,9 @@ authors = ["Yazalde Filimone <yazaldefilimon@gmail.com>"]
 repository = "https://github.com/DrWattsMitch/RustMediaPlayer"
 license = "Apache-2.0"
 
+[workspace]
+members = [".", "crates/rmp-hwaccel"]
+
 [dependencies]
 clap = { version = "4.5.60", features = ["derive"] }
 libc = { version = "0.2", optional = true }

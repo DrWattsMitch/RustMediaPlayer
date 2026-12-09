@@ -1,0 +1,26 @@
+[package]
+name = "rmp-hwaccel"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+rmp = { path = "../..", default-features = false }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+libloading = "0.9.1"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = "0.6.5"
+objc2-core-foundation = "0.3.2"
+objc2-core-media = "0.3.2"
+objc2-core-video = { version = "0.3.2", features = ["objc2-io-surface", "objc2-metal"] }
+objc2-io-surface = "0.3.2"
+objc2-metal = "0.3.2"
+objc2-video-toolbox = "0.3.2"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9.0", default-features = false, features = ["media", "api-level-28"] }

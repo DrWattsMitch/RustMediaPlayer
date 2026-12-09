@@ -32,7 +32,7 @@
 
 mod cabac;
 mod cavlc;
-mod consts;
+pub(crate) mod consts;
 mod deblock;
 pub mod decode;
 pub mod decoder;

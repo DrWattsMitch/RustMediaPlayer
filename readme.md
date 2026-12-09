@@ -555,6 +555,26 @@ scalar code, which stays as the fallback. All `unsafe` is confined to the
 small audited `src/simd` module. Set `RMP_SIMD=scalar` (or `sse2`, `neon`,
 `avx2`) to cap the level. See [docs/SIMD.md](docs/SIMD.md).
 
+## Hardware decoding
+
+`rmp::hw` defines a `HwDecoder` trait whose frames stay on the GPU as
+textures, and the separate `rmp-hwaccel` crate implements it with
+VideoToolbox (macOS/iOS: H.264, HEVC, AV1), VAAPI (Linux: H.264, with
+DMA-BUF export), D3D11VA (Windows: H.264) and MediaCodec (Android: H.264,
+HEVC, VP8, VP9, AV1). The platform FFI lives only in `rmp-hwaccel`, so
+`rmp` stays free of `unsafe`. VAAPI and D3D11VA sit behind a safe H.264
+front end in `rmp::hw::h264` (DPB, reference lists, output order). It is
+checked against the software decoder slice by slice.
+
+```rust
+let mut hw = rmp_hwaccel::open(&stream)?; // Err explains why; fall back to Resolver
+for frame in hw.decode(&packet)? {
+    let surface = frame.native(); // CVPixelBuffer, VA surface, D3D11 texture, AHardwareBuffer
+}
+```
+
+See [docs/HW_DECODING.md](docs/HW_DECODING.md).
+
 ## Fork Notice
 
 RMP is a fork of [FFmpReg](https://github.com/yazaldefilimone/ffmpreg),

@@ -31,6 +31,9 @@ impl ScalingLists {
 #[derive(Debug, Clone)]
 pub struct Sps {
 	pub profile_idc: u8,
+	/// constraint_set0_flag..constraint_set5_flag, MSB first (the byte after
+	/// profile_idc). Bit 6 (`0x40`) is constraint_set1: Constrained Baseline.
+	pub constraint_flags: u8,
 	pub level_idc: u8,
 	pub id: usize,
 	/// 1 = 4:2:0, 2 = 4:2:2 (4:4:4 and monochrome are rejected).
@@ -199,7 +202,7 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, Unsupported> {
 	let bad = Unsupported("invalid h264 sps");
 	let mut bs = BitReader::new(rbsp);
 	let profile_idc = bs.bits(8) as u8;
-	bs.skip(8); // constraint flags
+	let constraint_flags = bs.bits(8) as u8;
 	let level_idc = bs.bits(8) as u8;
 	let id = bs.ue() as usize;
 	if id >= MAX_SPS {
@@ -243,6 +246,7 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, Unsupported> {
 	let poc_type = bs.ue();
 	let mut sps = Sps {
 		profile_idc,
+		constraint_flags,
 		level_idc,
 		id,
 		chroma_format_idc,
@@ -340,6 +344,9 @@ pub struct Pps {
 	pub weighted_pred: bool,
 	pub weighted_bipred_idc: u32,
 	pub init_qp: i32,
+	/// pic_init_qs_minus26 + 26 (SP/SI slices only; hardware decoders
+	/// still take it).
+	pub init_qs: i32,
 	pub chroma_qp_offset: [i32; 2],
 	pub deblocking_control_present: bool,
 	pub constrained_intra_pred: bool,
@@ -427,7 +434,7 @@ pub fn parse_pps(
 	let weighted_pred = bs.bit();
 	let weighted_bipred_idc = bs.bits(2);
 	let init_qp = 26 + bs.se();
-	let _init_qs = bs.se();
+	let init_qs = 26 + bs.se();
 	let chroma_offset = bs.se();
 	let qp_bd = 6 * (sps.bit_depth as i32 - 8);
 	if !(-qp_bd..=51).contains(&init_qp) || !(-12..=12).contains(&chroma_offset) {
@@ -463,6 +470,7 @@ pub fn parse_pps(
 		weighted_pred,
 		weighted_bipred_idc,
 		init_qp,
+		init_qs,
 		chroma_qp_offset: [chroma_offset, second_offset],
 		deblocking_control_present,
 		constrained_intra_pred,

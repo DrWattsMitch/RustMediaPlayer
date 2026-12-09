@@ -1063,6 +1063,7 @@ mod tests {
 
 	fn sps() -> Sps {
 		Sps {
+			constraint_flags: 0,
 			profile_idc: 100,
 			level_idc: 40,
 			id: 0,

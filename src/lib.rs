@@ -5,6 +5,7 @@
 pub mod codecs;
 pub mod container;
 pub mod core;
+pub mod hw;
 pub mod io;
 mod message;
 pub mod process;

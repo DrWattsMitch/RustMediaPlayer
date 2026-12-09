@@ -43,3 +43,37 @@ jobs:
 
       - name: run ignored integration tests
         run: cargo test --test io -- --ignored
+
+  # Builds and tests the hardware decoding backends on each platform, so the
+  # VideoToolbox and D3D11VA code is compiled and linked for real. Hosted
+  # runners have no usable video decoder, so the comparison with the
+  # software decoder skips there (it prints why); VAAPI's layouts are
+  # checked against va.h on Linux.
+  hwaccel:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: checkout source
+        uses: actions/checkout@v4
+
+      - name: setup rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: install libva headers (layout check)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libva-dev
+
+      - name: cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      # Not `-D warnings`: clippy also lints `rmp` here, which has a few
+      # warnings of its own on current stable (vp9/av1 encoders).
+      - name: lint (clippy)
+        run: cargo clippy -p rmp-hwaccel --all-targets
+
+      - name: run tests
+        run: cargo test -p rmp-hwaccel -- --nocapture

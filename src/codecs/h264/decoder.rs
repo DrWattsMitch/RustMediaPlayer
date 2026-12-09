@@ -519,6 +519,8 @@ impl<T: Pixel> Engine<T> {
 		// here, in decode order; the macroblocks are decoded later, possibly
 		// on another thread.
 		let lists = self.dpb.ref_lists(&h, &sps, cur.poc).ok();
+		#[cfg(test)]
+		ref_list_trace::record(cur.poc, lists.as_ref());
 		let ok = lists.is_some();
 		cur.slices.push(SliceJob { pps, header: h, lists, rbsp: nal.rbsp });
 		self.current = Some(cur);
@@ -1138,5 +1140,42 @@ impl core::Decoder for H264Decoder {
 			State::Audio(_) | State::Subtitle(_) => Vec::new(),
 		};
 		Ok(DecodeOut { value: frames })
+	}
+}
+
+/// Test hook: the reference lists of every slice, as (POC, long-term)
+/// pairs, so the hardware front end (`crate::hw::h264`) can be checked
+/// against this decoder.
+#[cfg(test)]
+pub(crate) mod ref_list_trace {
+	use std::cell::RefCell;
+
+	use super::super::dpb::RefPic;
+	use super::Pixel;
+
+	pub type Lists = [Vec<Option<(i32, bool)>>; 2];
+
+	thread_local! {
+		static TRACE: RefCell<Option<Vec<(i32, Lists)>>> = const { RefCell::new(None) };
+	}
+
+	pub fn start() {
+		TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+	}
+
+	pub fn take() -> Vec<(i32, Lists)> {
+		TRACE.with(|t| t.borrow_mut().take().unwrap_or_default())
+	}
+
+	pub fn record<T: Pixel>(poc: i32, lists: Option<&[Vec<Option<RefPic<T>>>; 2]>) {
+		TRACE.with(|t| {
+			if let Some(trace) = t.borrow_mut().as_mut() {
+				let conv = |l: &Vec<Option<RefPic<T>>>| {
+					l.iter().map(|r| r.as_ref().map(|r| (r.poc, r.long))).collect()
+				};
+				let lists = lists.map_or([Vec::new(), Vec::new()], |l| [conv(&l[0]), conv(&l[1])]);
+				trace.push((poc, lists));
+			}
+		});
 	}
 }
