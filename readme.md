@@ -366,6 +366,11 @@ Containers:
   renditions, SegmentTemplate/Timeline/List/Base (DASH), multi-period and
   live presentations. **HLS output**: TS or fMP4 segments, AES-128 or
   SAMPLE-AES, WebVTT renditions, master playlist, sliding windows.
+- **MPEG program streams** (`.vob`, `.mpg`, `.mpeg`, `.m2p`): DVD-Video and
+  VCD/SVCD files and MPEG-1 system streams with MPEG-1/2 video, MPEG audio,
+  AC-3 and 16-bit LPCM; packets identical to `ffprobe`; GOP seeking. Raw
+  MPEG video elementary streams (`.m2v`, `.m1v`) too.
+- **PGS subtitle files** (`.sup`), as extracted from Blu-ray discs.
 - **WebVTT** (`.vtt`): demux and mux; HLS `X-TIMESTAMP-MAP` mapping.
 - **SubRip** (`.srt`) and **ASS/SSA** (`.ass`, `.ssa`): demux and mux (UTF-8,
   UTF-16 and Latin-1 files; ASS keeps its script header as extradata).
@@ -378,8 +383,13 @@ Codecs:
 - **ADPCM**: IMA (`adpcm_ima_wav`) and Microsoft (`adpcm_ms`) decoders,
   bit-exact with FFmpeg.
 - **Raw video**: passes planar YUV/gray frames through unchanged.
-- **MP3 (MPEG audio Layer III)**: decoder to 16-bit PCM, within ±1 LSB of
-  FFmpeg.
+- **MPEG audio (MP1, MP2, MP3)**: Layer I, II and III decoder to 16-bit
+  PCM, within ±1 LSB of FFmpeg (MP2 is the audio of DVB broadcasts, VCDs
+  and many DVDs).
+- **MPEG-2 and MPEG-1 video**: decoder for DVDs, broadcast TS, SVCD/VCD:
+  4:2:0, 4:2:2 and 4:4:4, frame and field pictures, every prediction mode
+  (frame, field, 16×8, dual prime), field DCT, alternate scan. Bit-exact
+  with FFmpeg; damaged slices are concealed.
 - **AAC-LC** and **H.264** (Baseline/Main/High, 8-bit 4:2:0) decoders.
 - **AAC-LC encoder**: block switching, psychoacoustic model, M/S stereo,
   bit reservoir; mono to 7.1 at 8-96 kHz; bit rate within ~0.5% of the
@@ -417,6 +427,12 @@ Codecs:
   timed text decode to timed cues (`Frame::Subtitle`) with the original
   markup, a plain-text rendering and the ASS event fields; `AssScript`
   parses an ASS header's styles for the player's renderer.
+- **Bitmap subtitles**: Blu-ray PGS (M2TS, Matroska, `.sup`) and DVB (TS)
+  decode to paletted bitmaps with their position on the video canvas;
+  pages render identically to FFmpeg.
+- **JPEG and PNG**: baseline/progressive JPEG (planes bit-exact with
+  FFmpeg) and every kind of PNG, for cover art (`AttachedImage::decode`,
+  `Image::to_rgba`) and for Motion JPEG / PNG video streams.
 
 Processing (`rmp::process`), so files can be transcoded and not only
 remuxed: sample-format conversion, resampling (polyphase windowed sinc),
@@ -437,7 +453,9 @@ See [docs/WAV_Y4M.md](docs/WAV_Y4M.md), [docs/MP3_MP4.md](docs/MP3_MP4.md),
 [docs/OPUS_PLC.md](docs/OPUS_PLC.md),
 [docs/VORBIS_VP9.md](docs/VORBIS_VP9.md),
 [docs/VP9_HIGH_BITDEPTH_SCALING.md](docs/VP9_HIGH_BITDEPTH_SCALING.md),
-[docs/SUBTITLES_VP8_ALAC.md](docs/SUBTITLES_VP8_ALAC.md) and
+[docs/SUBTITLES_VP8_ALAC.md](docs/SUBTITLES_VP8_ALAC.md),
+[docs/MPEG2_MP2_SUBTITLES_IMAGES.md](docs/MPEG2_MP2_SUBTITLES_IMAGES.md) (MPEG-2/MPEG-1 video,
+MP1/MP2, DVD program streams, PGS/DVB subtitles, JPEG/PNG) and
 [docs/THREADING.md](docs/THREADING.md) (H.264 and HEVC frame threads, HEVC
 WPP rows, VP9 tile threads, the transcode pipeline and how they compare with FFmpeg) and
 [docs/ZERO_COPY.md](docs/ZERO_COPY.md) (reference-counted frames and buffer

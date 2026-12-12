@@ -46,6 +46,9 @@ pub enum CodecPrivate {
 	Vp9Encoder(Box<crate::codecs::vp9::Vp9EncoderState>),
 	Ac3(Box<crate::codecs::ac3::Ac3DecoderState>),
 	Hevc(Box<crate::codecs::hevc::HevcDecoderState>),
+	Mpeg2(Box<crate::codecs::mpeg2::Mpeg2DecoderState>),
+	Pgs(Box<crate::codecs::subtitle::pgs::PgsDecoderState>),
+	Dvb(Box<crate::codecs::subtitle::dvb::DvbDecoderState>),
 	#[cfg(feature = "av1")]
 	Av1(Box<crate::codecs::av1::Av1DecoderState>),
 	#[cfg(feature = "av1")]
@@ -68,11 +71,13 @@ pub struct AudioState {
 	pub private: CodecPrivate,
 }
 
-/// State of a text subtitle decoder: the codec header (ASS `[Script Info]`
-/// and styles, WebVTT header) and the last cue's timing.
+/// State of a subtitle decoder: the codec header (ASS `[Script Info]`
+/// and styles, WebVTT header), the last cue's timing and, for graphical
+/// subtitles, the palettes, objects and regions carried between packets.
 #[derive(Debug, Clone)]
 pub struct SubtitleState {
 	pub codec_state: CodecState,
+	pub private: CodecPrivate,
 }
 
 #[derive(Debug, Clone)]

@@ -213,16 +213,31 @@ pub fn synth_granule(
 	pcm: &mut [i16],
 	lins: &mut [f32; SYNTH_SCRATCH_LEN],
 ) {
+	synth_slots(qmf_state, grbuf, 18, nch, pcm, lins);
+}
+
+/// Like [`synth_granule`] for the first `slots` (even, at most 18) time
+/// slots of `grbuf`: 12 for a Layer I frame or a Layer II part. Writes
+/// `32 * slots * nch` samples.
+pub fn synth_slots(
+	qmf_state: &mut [f32; QMF_STATE_LEN],
+	grbuf: &mut [f32; 2 * GRANULE_SIZE],
+	slots: usize,
+	nch: usize,
+	pcm: &mut [i16],
+	lins: &mut [f32; SYNTH_SCRATCH_LEN],
+) {
 	debug_assert!(nch == 1 || nch == 2);
-	debug_assert!(pcm.len() >= GRANULE_SIZE * nch);
+	debug_assert!(slots <= 18 && slots.is_multiple_of(2));
+	debug_assert!(pcm.len() >= 32 * slots * nch);
 	for ch in 0..nch {
-		dct_ii(&mut grbuf[ch * GRANULE_SIZE..(ch + 1) * GRANULE_SIZE], 18);
+		dct_ii(&mut grbuf[ch * GRANULE_SIZE..(ch + 1) * GRANULE_SIZE], slots);
 	}
 	lins[..QMF_STATE_LEN].copy_from_slice(qmf_state);
-	for i in (0..18).step_by(2) {
+	for i in (0..slots).step_by(2) {
 		synth(grbuf, i, nch, pcm, 32 * nch * i, lins, i * 64);
 	}
-	let history = &lins[18 * 64..18 * 64 + QMF_STATE_LEN];
+	let history = &lins[slots * 64..slots * 64 + QMF_STATE_LEN];
 	if nch == 1 {
 		// Mono only uses the even (left) lanes; keep odd lanes untouched,
 		// matching the reference decoder's output bit-for-bit.

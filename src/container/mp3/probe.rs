@@ -64,7 +64,10 @@ impl Probe for Mp3Probe {
 				return true;
 			}
 		}
-		hint.extension.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
+		hint
+			.extension
+			.as_deref()
+			.is_some_and(|e| ["mp3", "mp2", "mp1", "mpa"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 	}
 
 	fn create_demuxer(io: Box<dyn Io>) -> Result<Box<dyn Demuxer>> {

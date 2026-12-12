@@ -40,9 +40,33 @@ fn raw_video_still_passes_through() {
 #[test]
 fn decoder_for_agrees_with_has_decoder() {
 	let resolver = Resolver::new();
-	let audio_ids =
-		["pcm_s16le", "mp3", "aac", "ac3", "eac3", "flac", "alac", "opus", "vorbis", "dts", "mp2"];
-	let video_ids = ["h264", "hevc", "vp8", "vp9", "rawvideo", "yuv420p", "prores", "mpeg2video"];
+	let audio_ids = [
+		"pcm_s16le",
+		"mp3",
+		"aac",
+		"ac3",
+		"eac3",
+		"flac",
+		"alac",
+		"opus",
+		"vorbis",
+		"dts",
+		"mp2",
+		"mp1",
+	];
+	let video_ids = [
+		"h264",
+		"hevc",
+		"vp8",
+		"vp9",
+		"rawvideo",
+		"yuv420p",
+		"prores",
+		"mpeg2video",
+		"mpeg1video",
+		"mjpeg",
+		"png",
+	];
 	for id in audio_ids {
 		assert_eq!(resolver.decoder_for(&audio(id)).is_ok(), resolver.has_decoder(id), "{id}");
 	}

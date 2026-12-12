@@ -1,6 +1,7 @@
-//! MPEG-1/2/2.5 Audio Layer III decoder.
+//! MPEG-1/2/2.5 audio decoder: Layer I and II ([`super::layer12`], the
+//! `mp1`/`mp2` codecs of DVDs and DVB/ATSC broadcasts) and Layer III.
 //!
-//! Frame flow (one call to [`Mp3DecoderState::decode_frame`]):
+//! Layer III frame flow (one call to [`Mp3DecoderState::decode_frame`]):
 //!
 //! 1. parse header and side info,
 //! 2. assemble main data from the bit reservoir + this frame's payload,
@@ -13,6 +14,7 @@
 use super::bits::BitReader;
 use super::header::{FrameHeader, HEADER_SIZE};
 use super::layer3::{self, GRANULE_SIZE, GranuleInfo, StreamFlags};
+use super::layer12;
 use super::synth::{self, QMF_STATE_LEN, SYNTH_SCRATCH_LEN};
 use crate::core::{
 	self, AudioFrame, AudioState, Channels, CodecPrivate, CodecState, DecodeOut, Frame, Packet,
@@ -75,21 +77,21 @@ impl Mp3DecoderState {
 
 	/// Decodes the single frame at the start of `data`.
 	///
-	/// Errors only when `data` does not start with a complete Layer III
+	/// Errors only when `data` does not start with a complete MPEG audio
 	/// frame. Damaged frame *contents* are concealed (silence) so playback
 	/// timing stays intact, the same policy FFmpeg applies.
 	pub fn decode_frame(&mut self, data: &[u8]) -> Result<DecodedFrame> {
 		let header =
 			FrameHeader::parse(data).ok_or(Message::Codec("invalid mpeg audio frame header"))?;
-		if header.layer != 3 {
-			return Err(Message::Codec("only mpeg audio layer iii is supported"));
-		}
 		let frame = data.get(..header.frame_size).ok_or(Message::Codec("truncated mp3 frame"))?;
 
 		let format = (header.sample_rate, header.channels());
 		if self.last_format != Some(format) {
 			self.reset();
 			self.last_format = Some(format);
+		}
+		if header.layer != 3 {
+			return Ok(self.decode_layer12(header, frame));
 		}
 
 		let flags = StreamFlags::from_header(&header);
@@ -139,6 +141,57 @@ impl Mp3DecoderState {
 
 		self.save_reservoir(&main_data, main.pos());
 		Ok(DecodedFrame { header, pcm, complete })
+	}
+
+	/// Decodes a Layer I or II frame. These have no bit reservoir: a frame
+	/// whose allocation or samples run past its end is concealed with
+	/// silence and the filterbank history is cleared, as FFmpeg and
+	/// minimp3 do.
+	fn decode_layer12(&mut self, header: FrameHeader, frame: &[u8]) -> DecodedFrame {
+		let nch = usize::from(header.channels());
+		let mut pcm = vec![0i16; header.samples as usize * nch];
+		let mut bs = BitReader::new(&frame[HEADER_SIZE..]);
+		if header.has_crc {
+			bs.get_bits(16);
+		}
+		let sci = layer12::read_scale_info(&header, &mut bs);
+		// Layer I: one part of 12 slots read 4 × 1 at a time; Layer II:
+		// three parts of 12 slots, each read as 4 × 3 (§2.4.1.5).
+		let (group, parts) = if header.layer == 1 { (1, 1) } else { (3, 3) };
+		let mut grbuf = [0.0f32; 2 * GRANULE_SIZE];
+		let mut scratch = [0.0f32; SYNTH_SCRATCH_LEN];
+		let mut out = 0usize;
+		for part in 0..parts {
+			let mut slot = 0;
+			while slot < 12 {
+				slot += layer12::dequantize_granule(&mut grbuf, slot, &mut bs, &sci, group);
+			}
+			if bs.pos() > bs.limit() {
+				self.reset();
+				self.last_format = Some((header.sample_rate, header.channels()));
+				self.concealed_frames += 1;
+				pcm.fill(0);
+				return DecodedFrame { header, pcm, complete: false };
+			}
+			// Layer I has one scalefactor per band (stored in all three
+			// slots); part 2 is as good as part 0.
+			layer12::apply_scalefactors(&sci, if parts == 1 { 2 } else { part }, &mut grbuf);
+			let end = out + 384 * nch;
+			synth::synth_slots(
+				&mut self.qmf_state,
+				&mut grbuf,
+				12,
+				nch,
+				&mut pcm[out..end],
+				&mut scratch,
+			);
+			grbuf.fill(0.0);
+			out = end;
+		}
+		// A switch from Layer III would leave IMDCT overlap behind.
+		self.mdct_overlap = [[0.0; 9 * 32]; 2];
+		self.reservoir.clear();
+		DecodedFrame { header, pcm, complete: true }
 	}
 
 	fn decode_granule(
@@ -283,7 +336,7 @@ pub fn decode_packet(dec: &mut Mp3DecoderState, data: &[u8]) -> Result<Vec<Decod
 	while at + HEADER_SIZE <= data.len() {
 		let rest = &data[at..];
 		match FrameHeader::parse(rest) {
-			Some(h) if h.layer == 3 && h.frame_size <= rest.len() => {
+			Some(h) if h.frame_size <= rest.len() => {
 				out.push(dec.decode_frame(rest)?);
 				at += h.frame_size;
 			}
@@ -291,7 +344,7 @@ pub fn decode_packet(dec: &mut Mp3DecoderState, data: &[u8]) -> Result<Vec<Decod
 		}
 	}
 	if out.is_empty() && !data.is_empty() {
-		return Err(Message::Codec("no mp3 frame found in packet"));
+		return Err(Message::Codec("no mpeg audio frame found in packet"));
 	}
 	Ok(out)
 }

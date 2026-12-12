@@ -1,0 +1,13 @@
+# name format adler32 (zlib's, seeded with 1) of the reference samples:
+# JPEG: FFmpeg's native planes (ffmpeg -cpuflags 0 -idct simple -i X -f rawvideo);
+# PNG: RGBA from Pillow (8-bit) or FFmpeg rgba64le high bytes (16-bit).
+baseline_420.jpg native 0x6046ccc3
+progressive_444.jpg native 0x8aaf2d4d
+gray.jpg native 0x253daced
+restart_420.jpg native 0xb53fcca3
+palette_4bit.png rgba 0x55ed3e29
+palette_trns.png rgba 0x173a2b53
+rgb.png rgba 0xaab649ad
+cmyk.jpg rgba 0xcfb84ef6
+gray16.png rgba 0xa78d6809
+adam7_rgba16.png rgba 0xa861ecd1

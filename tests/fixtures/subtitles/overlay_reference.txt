@@ -1,0 +1,5 @@
+# adler32 of FFmpeg's rgb24 overlay of the subtitles on black 720x576
+# (ffmpeg -i X -filter_complex 'color=black:s=720x576:r=25:d=5,format=rgb24[bg];[bg][0:s]overlay=format=rgb:eof_action=pass,format=rgb24')
+test.sup 5 0xa204b8c0
+test.sup 40 0x595156fd
+dvb.ts 5 0x595156fd

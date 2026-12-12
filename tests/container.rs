@@ -59,3 +59,6 @@ mod mpegts_muxer_test;
 
 #[path = "container/streaming/hls_output_test.rs"]
 mod hls_output_test;
+
+#[path = "container/mpegps/demuxer_test.rs"]
+mod mpegps_demuxer_test;

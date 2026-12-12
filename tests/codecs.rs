@@ -3,6 +3,12 @@ mod common;
 #[path = "codecs/mp3_decoder_test.rs"]
 mod mp3_decoder_test;
 
+#[path = "codecs/mp2_decoder_test.rs"]
+mod mp2_decoder_test;
+
+#[path = "codecs/mpeg2_decoder_test.rs"]
+mod mpeg2_decoder_test;
+
 #[path = "codecs/aac_decoder_test.rs"]
 mod aac_decoder_test;
 
@@ -44,6 +50,12 @@ mod hevc_decoder_test;
 
 #[path = "codecs/subtitle_decoder_test.rs"]
 mod subtitle_decoder_test;
+
+#[path = "codecs/bitmap_subtitle_test.rs"]
+mod bitmap_subtitle_test;
+
+#[path = "codecs/image_decoder_test.rs"]
+mod image_decoder_test;
 
 #[path = "codecs/alac_decoder_test.rs"]
 mod alac_decoder_test;

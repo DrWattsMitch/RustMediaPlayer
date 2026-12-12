@@ -1,14 +1,18 @@
-//! Text subtitle decoding: SubRip, WebVTT, ASS/SSA and MP4 timed text
+//! Subtitle decoding. Text: SubRip, WebVTT, ASS/SSA and MP4 timed text
 //! (`mov_text`) packets become [`SubtitleFrame`] cues with their timing,
 //! their original markup and a plain-text rendering. Drawing them is left
 //! to the player; [`ass::AssScript`] parses the styles an ASS renderer
-//! needs from the stream's extradata.
+//! needs from the stream's extradata. Graphical: Blu-ray PGS ([`pgs`]) and
+//! DVB ([`dvb`]) subtitles become paletted bitmaps.
 //!
 //! FFmpeg: `libavcodec/srtdec.c`, `webvttdec.c`, `assdec.c`, `movtextdec.c`
 //! (which all convert to ASS; RMP keeps each format's own markup instead).
 
 pub mod ass;
+mod bitmap;
+pub mod dvb;
 pub mod markup;
+pub mod pgs;
 
 use crate::core::{
 	CodecState, DecodeOut, Decoder, Frame, Packet, Parameters, State, SubtitleFormat, SubtitleFrame,
@@ -112,8 +116,18 @@ fn cue(
 		SubtitleFormat::WebVtt => markup::webvtt_to_text(&markup),
 		SubtitleFormat::Ass => markup::ass_to_text(&markup, soft_breaks),
 		SubtitleFormat::Plain => markup.replace("\r\n", "\n").trim_end().to_string(),
+		SubtitleFormat::Bitmap => String::new(),
 	};
-	SubtitleFrame { pts: packet.pts, duration: packet.duration, text, markup, format, ass: None }
+	SubtitleFrame {
+		pts: packet.pts,
+		duration: packet.duration,
+		text,
+		markup,
+		format,
+		ass: None,
+		bitmaps: Vec::new(),
+		canvas: None,
+	}
 }
 
 impl Decoder for SubtitleDecoder {
@@ -125,6 +139,7 @@ impl Decoder for SubtitleDecoder {
 				dts: None,
 				last_pts: None,
 			},
+			private: crate::core::CodecPrivate::None,
 		})
 	}
 
@@ -173,6 +188,85 @@ impl Decoder for SubtitleDecoder {
 				}
 				frame.ass = Some(event);
 				frames.push(frame);
+			}
+		}
+		st.codec_state.last_pts = packet.pts;
+		Ok(DecodeOut { value: frames.into_iter().map(Frame::Subtitle).collect() })
+	}
+
+	fn flush(&self, _state: &mut State) -> Result<DecodeOut> {
+		Ok(DecodeOut { value: Vec::new() })
+	}
+}
+
+/// The graphical subtitle codecs RMP decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitmapCodec {
+	/// Blu-ray presentation graphics (`hdmv_pgs_subtitle`).
+	Pgs,
+	/// DVB subtitles (`dvb_subtitle`).
+	Dvb,
+}
+
+/// [`Decoder`] for PGS and DVB subtitles: packets in, [`SubtitleFrame`]s
+/// with [`SubtitleFormat::Bitmap`] out (one per display set).
+#[derive(Debug, Clone)]
+pub struct BitmapSubtitleDecoder {
+	codec: BitmapCodec,
+}
+
+impl BitmapSubtitleDecoder {
+	pub fn for_id(id: &str) -> Option<Self> {
+		let codec = match id {
+			"hdmv_pgs_subtitle" | "pgssub" => BitmapCodec::Pgs,
+			"dvb_subtitle" | "dvbsub" => BitmapCodec::Dvb,
+			_ => return None,
+		};
+		Some(Self { codec })
+	}
+
+	fn private(&self) -> crate::core::CodecPrivate {
+		match self.codec {
+			BitmapCodec::Pgs => crate::core::CodecPrivate::Pgs(Box::default()),
+			BitmapCodec::Dvb => crate::core::CodecPrivate::Dvb(Box::default()),
+		}
+	}
+}
+
+impl Decoder for BitmapSubtitleDecoder {
+	fn create_state(&self, parameters: &Parameters) -> State {
+		State::Subtitle(SubtitleState {
+			codec_state: CodecState {
+				extradata: parameters.extradata.clone(),
+				pts: None,
+				dts: None,
+				last_pts: None,
+			},
+			private: self.private(),
+		})
+	}
+
+	fn decode(&self, state: &mut State, packet: Packet) -> Result<DecodeOut> {
+		let State::Subtitle(st) = state else {
+			return Err(Message::Codec("subtitle decoder requires a subtitle state"));
+		};
+		use crate::core::CodecPrivate;
+		let matches = matches!(
+			(&st.private, self.codec),
+			(CodecPrivate::Pgs(_), BitmapCodec::Pgs) | (CodecPrivate::Dvb(_), BitmapCodec::Dvb)
+		);
+		if !matches {
+			st.private = self.private();
+		}
+		let mut frames = match &mut st.private {
+			CodecPrivate::Pgs(dec) => dec.decode(&packet.data, packet.pts),
+			CodecPrivate::Dvb(dec) => dec.decode(&packet.data, packet.pts),
+			_ => Vec::new(),
+		};
+		// A DVB page time-out is in seconds; give it the packet's time base.
+		for f in &mut frames {
+			if let (Some(d), Some(pts)) = (f.duration, f.pts) {
+				f.duration = d.rescale(pts.base()).or(Some(d));
 			}
 		}
 		st.codec_state.last_pts = packet.pts;

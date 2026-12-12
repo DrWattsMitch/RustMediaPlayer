@@ -1,0 +1,10 @@
+#software: Lavf60.16.100
+#tb 0: 1/25
+#media_type 0: video
+#codec_id 0: rawvideo
+#dimensions 0: 720x576
+#sar 0: 16/15
+0,          0,          0,        1,   622080, 0xfa315449
+0,          1,          1,        1,   622080, 0x7a22cb8f
+0,          2,          2,        1,   622080, 0xaa501f9a
+0,          3,          3,        1,   622080, 0x24da4ce6

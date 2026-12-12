@@ -33,10 +33,14 @@ impl Resolver {
 		pcm::PcmCodec::from_id(codec).is_some()
 			|| adpcm::AdpcmDecoder::for_id(codec).is_some()
 			|| crate::codecs::subtitle::SubtitleCodec::from_id(codec).is_some()
+			|| crate::codecs::subtitle::BitmapSubtitleDecoder::for_id(codec).is_some()
+			|| crate::codecs::image::ImageDecoder::handles(codec)
 			|| (cfg!(feature = "av1") && codec == "av1")
 			|| matches!(
 				codec,
 				"mp3"
+					| "mp2"
+					| "mp1"
 					| "aac"
 					| "ac3"
 					| "eac3"
@@ -48,6 +52,8 @@ impl Resolver {
 					| "vorbis"
 					| "vp8"
 					| "vp9"
+					| "mpeg2video"
+					| "mpeg1video"
 					| "rawvideo"
 			) || crate::core::Pixel::from_name(codec).is_some()
 	}
@@ -67,8 +73,11 @@ impl Resolver {
 		if let Some(decoder) = crate::codecs::subtitle::SubtitleDecoder::for_id(id) {
 			return Ok(Box::new(decoder));
 		}
+		if let Some(decoder) = crate::codecs::subtitle::BitmapSubtitleDecoder::for_id(id) {
+			return Ok(Box::new(decoder));
+		}
 		Ok(match id {
-			"mp3" => Box::new(mp3::Mp3Decoder::new()),
+			"mp3" | "mp2" | "mp1" => Box::new(mp3::Mp3Decoder::new()),
 			"aac" => Box::new(aac::AacDecoder::new()),
 			"ac3" | "eac3" => Box::new(ac3::Ac3Decoder::new()),
 			#[cfg(feature = "av1")]
@@ -81,6 +90,8 @@ impl Resolver {
 			"vorbis" => Box::new(vorbis::VorbisDecoder::new()),
 			"vp8" => Box::new(crate::codecs::vp8::Vp8Decoder::new()),
 			"vp9" => Box::new(vp9::Vp9Decoder::new()),
+			"mpeg2video" | "mpeg1video" => Box::new(crate::codecs::mpeg2::Mpeg2Decoder::new()),
+			"mjpeg" | "jpeg" | "jpg" | "png" => Box::new(crate::codecs::image::ImageDecoder::new()),
 			"rawvideo" => Box::new(raw::decoder::Decoder::new(stream.kind)),
 			_ if crate::core::Pixel::from_name(id).is_some() => {
 				Box::new(raw::decoder::Decoder::new(stream.kind))

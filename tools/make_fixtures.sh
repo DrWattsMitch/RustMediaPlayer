@@ -26,6 +26,19 @@ ff -f lavfi -i "sine=f=440:d=1:sample_rate=44100" -i /tmp/rmp_cover.png -map 0 -
 	-metadata track="2/9" -metadata disc="1/2" -metadata genre="Jazz" -metadata date=2023 -metadata comment="m4a fixture" \
 	mp4/aac_tagged_cover.m4a
 
+# --- MPEG audio Layer I/II (needs libtwolame for joint stereo) ---
+mkdir -p mp2
+ff -f lavfi -i "aevalsrc='0.4*sin(2*PI*440*t)+0.1*sin(2*PI*5000*t)|0.3*sin(2*PI*660*t)+0.05*sin(2*PI*9000*t)':s=48000:d=0.25" \
+	-c:a libtwolame -b:a 128k -mode joint_stereo mp2/joint_48k.mp2
+# twolame's first frame is joint stereo, the rest plain stereo until the last;
+# FFmpeg's demuxer discards such a first frame as junk, so drop it here.
+tail -c +385 mp2/joint_48k.mp2 > mp2/joint_48k.tmp && mv mp2/joint_48k.tmp mp2/joint_48k.mp2
+ff -f lavfi -i "aevalsrc='0.5*sin(2*PI*300*t)+0.2*sin(2*PI*1700*t)':s=24000:d=0.25" -ac 2 -c:a mp2 -b:a 64k mp2/lsf_24k.mp2
+ff -f lavfi -i "aevalsrc='0.5*sin(2*PI*300*t)':s=32000:d=0.25" -ac 1 -c:a mp2 -b:a 48k mp2/lowrate_32k_mono.mp2
+# FFmpeg has no Layer I encoder: random valid frames exercise every code path.
+python3 ../../tools/gen_layer1_stream.py mp2/random_layer1_joint.mp1 joint 8 7
+for f in mp2/*.mp2 mp2/*.mp1; do ff -c:a "${f##*.}float" -i "$f" -f s16le "${f%.*}.ffmpeg.s16le"; done
+
 # --- WAV (PCM layouts, ADPCM) and Y4M: need only FFmpeg's built-in codecs. ---
 mkdir -p wav/pcm wav/adpcm y4m
 # One 16-bit source; every PCM layout is FFmpeg's encode of it, so the PCM
@@ -344,3 +357,43 @@ mpd = f'''<?xml version="1.0"?>
 open(f"{d}/manifest.mpd", "w").write(mpd)
 PY
 ts_packets dash/base/v.mp4 dash/base/v.packets.csv
+
+# --- MPEG-2 / MPEG-1 video, program streams, bitmap subtitles, images ---
+# References come from FFmpeg's C decoding path (its x86 SIMD IDCT differs
+# in the last bit from the C one RMP matches).
+mkdir -p mpeg2 mpegps subtitles image
+ff -f lavfi -i testsrc2=s=176x144:r=25:d=0.6 -c:v mpeg2video -b:v 600k -g 6 -bf 2 mpeg2/progressive_bframes.mkv
+ff -f lavfi -i testsrc2=s=176x144:r=50:d=1 -vf tinterlace=4 -pix_fmt yuv422p -c:v mpeg2video -b:v 700k -qmax 28 \
+	-g 6 -bf 2 -flags +ilme+ildct -top 1 -non_linear_quant 1 -intra_vlc 1 -dc 10 -alternate_scan 1 -frames:v 12 \
+	mpeg2/interlaced_422.mkv
+ff -f lavfi -i testsrc2=s=176x144:r=25:d=0.6 -c:v mpeg1video -b:v 500k -g 6 -bf 2 mpeg2/mpeg1_bframes.mkv
+# Field pictures and dual prime: the MSSG reference encoder (mpeg2encode),
+# 720x576 interlaced testsrc2, fieldpic=1 with M=3 (fields_bframes) or
+# M=1 + dual prime (fields_dualprime), fieldpic=0 + dual prime
+# (frame_dualprime); then cut with `ffmpeg -fflags +genpts -r 25 -i X.m2v
+# -c copy -frames:v 4|3 X.mkv`. Not regenerated here.
+# mpegts/mpeg2_mp2.ts is made in the MPEG-TS section above.
+for f in mpeg2/*.mkv mpegts/mpeg2_mp2.ts; do ff -cpuflags 0 -idct simple -i "$f" -map 0:v -f framecrc "${f%.*}.framecrc"; done
+
+ff -f lavfi -i testsrc2=s=176x144:r=25:d=0.8 -f lavfi -i "sine=f=440:d=0.8:sample_rate=48000" -c:v mpeg2video \
+	-b:v 600k -g 6 -bf 2 -c:a ac3 -b:a 128k -ac 2 -f dvd mpegps/dvd_ac3.vob
+ff -f lavfi -i testsrc2=s=176x144:r=25:d=0.6 -f lavfi -i "sine=f=440:d=0.6:sample_rate=48000" -c:v mpeg2video \
+	-b:v 600k -g 6 -bf 2 -c:a pcm_dvd -ac 2 -f dvd mpegps/dvd_lpcm.vob
+ff -f lavfi -i testsrc2=s=176x144:r=25:d=0.6 -f lavfi -i "sine=f=440:d=0.6:sample_rate=44100" -c:v mpeg1video \
+	-b:v 500k -g 6 -bf 2 -c:a mp2 -b:a 128k -f mpeg mpegps/mpeg1_system.mpg
+ff -f lavfi -i testsrc2=s=176x144:r=25:d=0.6 -c:v mpeg2video -b:v 600k -g 6 -bf 2 -f mpeg2video mpegps/raw.m2v
+for f in mpegps/*.vob mpegps/*.mpg mpegps/*.m2v; do
+	ff -cpuflags 0 -idct simple -i "$f" -map 0:v -f framecrc "${f%.*}.framecrc"
+	ffprobe -v error -show_entries packet=stream_index,pts,flags,size -of csv=p=0 "$f" > "${f%.*}.packets.csv"
+done
+ff -i mpegps/dvd_lpcm.vob -map 0:a -f s16le mpegps/dvd_lpcm.ffmpeg.s16le
+
+python3 ../../tools/gen_pgs_sup.py subtitles/pgs_720x576.sup 720 576
+ff -i subtitles/pgs_720x576.sup -map 0 -c copy -f matroska subtitles/pgs.mks
+ff -i subtitles/pgs_720x576.sup -c:s dvbsub -f mpegts mpegts/dvb_subtitles.ts
+# subtitles/overlay_reference.txt: adler32 of FFmpeg's rgb24 render of each
+# stream (see the file's header) at frames 5 and 40 (.sup) and 5 (DVB).
+
+# Images: 60x36 testsrc2 saved by Pillow (JPEG variants, PNG palettes) and
+# ImageMagick (restart intervals, 16-bit Adam7); image/reference.txt holds
+# the checksums of FFmpeg's planes (JPEG) and Pillow's/FFmpeg's RGBA (PNG).

@@ -1,9 +1,14 @@
-//! Decoded text subtitles: one timed cue per frame.
+//! Decoded subtitles: one timed cue per frame.
 //!
 //! FFmpeg decodes every text subtitle codec into an `AVSubtitle` whose
 //! rectangles carry ASS dialogue lines. RMP keeps the cue's own markup and
 //! adds a plain-text rendering, so a player can either draw the text as it
 //! is or interpret the styling itself; rendering stays in the player.
+//!
+//! Graphical subtitles (Blu-ray PGS, DVB) decode to [`SubtitleBitmap`]s:
+//! paletted images placed on a canvas of [`SubtitleFrame::canvas`] size,
+//! like FFmpeg's `SUBTITLE_BITMAP` rectangles. A bitmap frame with no
+//! bitmaps clears the screen.
 
 use crate::core::Time;
 
@@ -21,6 +26,37 @@ pub enum SubtitleFormat {
 	Ass,
 	/// Unstyled text (MP4 `tx3g` / `mov_text`, plain `text`).
 	Plain,
+	/// Images ([`SubtitleFrame::bitmaps`]); `text` and `markup` are empty.
+	Bitmap,
+}
+
+/// One image of a graphical subtitle: a palette index per pixel and the
+/// palette, placed at (`x`, `y`) on the frame's canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleBitmap {
+	pub x: u32,
+	pub y: u32,
+	pub width: u32,
+	pub height: u32,
+	/// `width * height` palette indices, row by row.
+	pub indices: Vec<u8>,
+	/// Straight-alpha RGBA colours by index (at most 256).
+	pub palette: Vec<[u8; 4]>,
+	/// Blu-ray "forced" object: shown even with subtitles turned off
+	/// (translations of on-screen text, for instance).
+	pub forced: bool,
+}
+
+impl SubtitleBitmap {
+	/// The image as straight-alpha RGBA, 4 bytes per pixel. Indices past the
+	/// palette are transparent.
+	pub fn to_rgba(&self) -> Vec<u8> {
+		let mut out = Vec::with_capacity(self.indices.len() * 4);
+		for &i in &self.indices {
+			out.extend_from_slice(&self.palette.get(usize::from(i)).copied().unwrap_or([0; 4]));
+		}
+		out
+	}
 }
 
 /// The fields of an ASS `Dialogue` event other than its times and text,
@@ -55,6 +91,12 @@ pub struct SubtitleFrame {
 	pub format: SubtitleFormat,
 	/// The event fields of an ASS cue.
 	pub ass: Option<AssEvent>,
+	/// Graphical subtitles' images (empty for text, and for a frame that
+	/// clears the screen).
+	pub bitmaps: Vec<SubtitleBitmap>,
+	/// Width and height of the canvas bitmap positions refer to (the video
+	/// size the subtitles were authored for).
+	pub canvas: Option<(u32, u32)>,
 }
 
 impl SubtitleFrame {

@@ -40,6 +40,16 @@ pub fn detect(data: &[u8], io: Box<dyn Io>) -> Result<Box<dyn Demuxer>> {
 		return mp4::Mp4Probe::create_demuxer(io);
 	}
 
+	// Program streams start with a pack header; raw MPEG video with a
+	// sequence header. Both before the audio formats, whose sync words
+	// their payloads can contain.
+	if crate::container::mpegps::PsProbe::demuxer_matches(data) {
+		return crate::container::mpegps::PsProbe::create_demuxer(io);
+	}
+	if crate::container::mpegps::MpegVideoProbe::demuxer_matches(data) {
+		return crate::container::mpegps::MpegVideoProbe::create_demuxer(io);
+	}
+
 	// A transport stream has no magic number, but sync bytes every 188
 	// (192, 204) bytes are distinctive; checked before the audio formats
 	// whose sync words a TS payload could contain.
@@ -59,6 +69,10 @@ pub fn detect(data: &[u8], io: Box<dyn Io>) -> Result<Box<dyn Demuxer>> {
 
 	if crate::container::srt::SrtProbe::demuxer_matches(data) {
 		return crate::container::srt::SrtProbe::create_demuxer(io);
+	}
+
+	if crate::container::sup::SupProbe::demuxer_matches(data) {
+		return crate::container::sup::SupProbe::create_demuxer(io);
 	}
 
 	// AC-3's 16-bit sync word is stronger than MPEG audio's, and the probe

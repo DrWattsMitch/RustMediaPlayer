@@ -411,6 +411,41 @@ fn y4m_demuxer_survives_corruption() {
 }
 
 #[test]
+fn program_streams_and_mpeg_video_survive_corruption() {
+	use rmp::container::mpegps::{MpegVideoDemuxer, PsDemuxer};
+	use rmp::container::mpegts::TsDemuxer;
+	let sources = [
+		fixture("mpegps/dvd_ac3.vob"),
+		fixture("mpegps/dvd_lpcm.vob"),
+		fixture("mpegps/mpeg1_system.mpg"),
+		fixture("mpegps/raw.m2v"),
+		fixture("mpegts/mpeg2_mp2.ts"),
+	];
+	let mut rng = Rng::new(seed() ^ 0x2E62);
+	for round in 0..rounds() {
+		let i = round as usize % sources.len();
+		let data = mutate(&sources[i], &mut rng);
+		match i {
+			3 => {
+				if let Ok(mut d) = MpegVideoDemuxer::new(memory(data)) {
+					decode_every_stream(&mut d);
+				}
+			}
+			4 => {
+				if let Ok(mut d) = TsDemuxer::new(memory(data)) {
+					decode_every_stream(&mut d);
+				}
+			}
+			_ => {
+				if let Ok(mut d) = PsDemuxer::new(memory(data)) {
+					decode_every_stream(&mut d);
+				}
+			}
+		}
+	}
+}
+
+#[test]
 fn random_bytes_are_rejected_cleanly() {
 	let mut rng = Rng::new(42);
 	for len in [0usize, 1, 7, 8, 16, 100, 5000] {
@@ -423,6 +458,8 @@ fn random_bytes_are_rejected_cleanly() {
 		let _ = MkvDemuxer::new(memory(data.clone()));
 		let _ = FlacDemuxer::new(memory(data.clone()));
 		let _ = OggDemuxer::new(memory(data.clone()));
+		let _ = rmp::container::mpegps::PsDemuxer::new(memory(data.clone()));
+		let _ = rmp::container::mpegps::MpegVideoDemuxer::new(memory(data.clone()));
 	}
 	// Valid magic followed by noise.
 	for magic in [
