@@ -8,7 +8,8 @@ use super::ebml::{self, Children, id};
 use crate::codecs::flac;
 use crate::container::xiph;
 use crate::core::{
-	CodecId, Metadata, Parameters, RawValue, Stream, StreamId, StreamKind, TimeBase,
+	CodecId, ContentLight, HdrMetadata, MasteringDisplay, Metadata, Parameters, RawValue, Stream,
+	StreamId, StreamKind, TimeBase,
 };
 
 /// Matroska `TrackType` values.
@@ -204,6 +205,7 @@ pub fn parse_entry(entry: &[u8], index: usize, time_base: TimeBase) -> Result<Tr
 		pixel_format: None,
 		extradata: private.to_vec(),
 		bits_per_sample: None,
+		hdr: crate::core::HdrMetadata::default(),
 	};
 	let mut bit_depth = 0;
 	let mut output_rate = 0;
@@ -212,6 +214,9 @@ pub fn parse_entry(entry: &[u8], index: usize, time_base: TimeBase) -> Result<Tr
 		let height = ebml::child_uint(video, id::PIXEL_HEIGHT, 0);
 		parameters.width = u32::try_from(width).ok().filter(|&w| w > 0);
 		parameters.height = u32::try_from(height).ok().filter(|&h| h > 0);
+		if let Some(colour) = ebml::find(video, id::COLOUR) {
+			parameters.hdr = parse_colour(colour);
+		}
 		if codec_id == "V_UNCOMPRESSED" {
 			let fourcc = ebml::find(video, id::COLOUR_SPACE).and_then(|b| <[u8; 4]>::try_from(b).ok());
 			parameters.pixel_format = fourcc.and_then(pixel_format_for).map(str::to_string);
@@ -316,6 +321,76 @@ pub fn parse_entry(entry: &[u8], index: usize, time_base: TimeBase) -> Result<Tr
 		default_duration_ns: ebml::child_uint(entry, id::DEFAULT_DURATION, 0),
 		strip_prefix,
 	})
+}
+
+/// The HDR metadata of a `Colour` element (FFmpeg's
+/// `mkv_parse_video_color`): `MaxCLL` / `MaxFALL` when both are set, and
+/// each half of `MasteringMetadata` when it is complete and sane (every
+/// chromaticity positive; `0 <= min < max` luminance, with min present).
+pub fn parse_colour(colour: &[u8]) -> HdrMetadata {
+	let mut hdr = HdrMetadata::default();
+	let (cll, fall) =
+		(ebml::child_uint(colour, id::MAX_CLL, 0), ebml::child_uint(colour, id::MAX_FALL, 0));
+	if cll > 0 && fall > 0 {
+		let clamp = |v: u64| u16::try_from(v).unwrap_or(u16::MAX);
+		hdr.content_light = Some(ContentLight { max_cll: clamp(cll), max_fall: clamp(fall) });
+	}
+	let Some(m) = ebml::find(colour, id::MASTERING_METADATA) else { return hdr };
+	let f = |wanted| ebml::child_float(m, wanted).filter(|v| v.is_finite());
+	let xy = |x, y| Some([f(x).filter(|&v| v > 0.0)?, f(y).filter(|&v| v > 0.0)?]);
+	let primaries = (|| {
+		Some((
+			[
+				xy(id::PRIMARY_R_X, id::PRIMARY_R_Y)?,
+				xy(id::PRIMARY_G_X, id::PRIMARY_G_Y)?,
+				xy(id::PRIMARY_B_X, id::PRIMARY_B_Y)?,
+			],
+			xy(id::WHITE_POINT_X, id::WHITE_POINT_Y)?,
+		))
+	})();
+	let luminance = match (f(id::LUMINANCE_MIN), f(id::LUMINANCE_MAX)) {
+		(Some(min), Some(max)) if min >= 0.0 && max > min => Some((min, max)),
+		_ => None,
+	};
+	let mastering = MasteringDisplay::from_f64(primaries, luminance);
+	if !mastering.is_empty() {
+		hdr.mastering_display = Some(mastering);
+	}
+	hdr
+}
+
+/// Writes a `Colour` element for `hdr` (FFmpeg's `mkv_write_video_color`,
+/// HDR part), or nothing when it is empty.
+pub fn put_colour(out: &mut Vec<u8>, hdr: &HdrMetadata) {
+	if hdr.is_empty() {
+		return;
+	}
+	ebml::put_master(out, id::COLOUR, |c| {
+		if let Some(l) = &hdr.content_light {
+			ebml::put_uint(c, id::MAX_CLL, u64::from(l.max_cll));
+			ebml::put_uint(c, id::MAX_FALL, u64::from(l.max_fall));
+		}
+		let Some(m) = hdr.mastering_display.filter(|m| !m.is_empty()) else { return };
+		ebml::put_master(c, id::MASTERING_METADATA, |mm| {
+			if let Some(p) = &m.primaries {
+				let ids = [
+					(id::PRIMARY_R_X, id::PRIMARY_R_Y),
+					(id::PRIMARY_G_X, id::PRIMARY_G_Y),
+					(id::PRIMARY_B_X, id::PRIMARY_B_Y),
+					(id::WHITE_POINT_X, id::WHITE_POINT_Y),
+				];
+				let coords = [p.rgb[0], p.rgb[1], p.rgb[2], p.white_point];
+				for ((x, y), c) in ids.into_iter().zip(coords) {
+					ebml::put_float(mm, x, c[0].to_f64());
+					ebml::put_float(mm, y, c[1].to_f64());
+				}
+			}
+			if let Some(l) = &m.luminance {
+				ebml::put_float(mm, id::LUMINANCE_MAX, l.max.to_f64());
+				ebml::put_float(mm, id::LUMINANCE_MIN, l.min.to_f64());
+			}
+		});
+	});
 }
 
 /// FourCC ↔ pixel format for `V_UNCOMPRESSED` tracks (`ColourSpace`), the
@@ -500,5 +575,36 @@ mod tests {
 		for (fourcc, name) in RAW_FOURCCS {
 			assert_eq!(pixel_format_for(fourcc), Some(name));
 		}
+	}
+
+	#[test]
+	fn colour_round_trip_and_validation() {
+		let hdr = HdrMetadata {
+			mastering_display: Some(MasteringDisplay::from_f64(
+				Some(([[0.68, 0.32], [0.265, 0.69], [0.15, 0.06]], [0.3127, 0.329])),
+				Some((0.005, 1000.0)),
+			)),
+			content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }),
+		};
+		let mut out = Vec::new();
+		put_colour(&mut out, &hdr);
+		let colour = ebml::find(&out, id::COLOUR).unwrap();
+		assert_eq!(parse_colour(colour), hdr);
+		// FFmpeg ignores a light level with a zero half, primaries with a
+		// zero coordinate and a luminance range with min >= max.
+		let mut bad = Vec::new();
+		ebml::put_master(&mut bad, id::COLOUR, |c| {
+			ebml::put_uint(c, id::MAX_CLL, 1000);
+			ebml::put_uint(c, id::MAX_FALL, 0);
+			ebml::put_master(c, id::MASTERING_METADATA, |m| {
+				ebml::put_float(m, id::PRIMARY_R_X, 0.0);
+				ebml::put_float(m, id::LUMINANCE_MAX, 100.0);
+				ebml::put_float(m, id::LUMINANCE_MIN, 100.0);
+			});
+		});
+		assert!(parse_colour(ebml::find(&bad, id::COLOUR).unwrap()).is_empty());
+		let mut none = Vec::new();
+		put_colour(&mut none, &HdrMetadata::default());
+		assert!(none.is_empty());
 	}
 }

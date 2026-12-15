@@ -38,6 +38,8 @@ pub struct Picture<T: Pixel = u8> {
 	pub data: Arc<PicData<T>>,
 	pub pts: Option<Time>,
 	pub keyframe: bool,
+	/// HDR metadata from SEI in effect for this picture.
+	pub hdr: crate::core::HdrMetadata,
 	/// Frames inserted for a frame_num gap; never output.
 	pub non_existing: bool,
 	/// Coded as field pictures (its macroblock motion is stored per field,
@@ -1133,6 +1135,7 @@ mod tests {
 			data: Arc::new(PicData::pending(2, 8, true, false, PicPlanes::default())),
 			pts: None,
 			keyframe: false,
+			hdr: Default::default(),
 			non_existing: false,
 			field_coded: true,
 		})

@@ -189,6 +189,7 @@ pub(crate) fn text_stream(codec: &str, time_base: TimeBase, extradata: Vec<u8>) 
 			pixel_format: None,
 			extradata,
 			bits_per_sample: None,
+			hdr: crate::core::HdrMetadata::default(),
 		},
 		metadata: Metadata::default(),
 	}

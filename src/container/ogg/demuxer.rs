@@ -183,6 +183,7 @@ fn new_logical(first: &[u8], serial: u32, index: usize) -> Option<Logical> {
 		pixel_format: None,
 		extradata: Vec::new(),
 		bits_per_sample: None,
+		hdr: crate::core::HdrMetadata::default(),
 	};
 	let mut metadata = Metadata::default();
 	let (mapping, headers_left, pre_skip, vorbis_headers) = if first.starts_with(b"OpusHead") {

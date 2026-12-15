@@ -203,6 +203,7 @@ impl core::Decoder for ImageDecoder {
 			pixel: Pixel { depth: 8, format: PixelFormat::YUV420 },
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState {
 				extradata: parameters.extradata.clone(),
 				pts: None,

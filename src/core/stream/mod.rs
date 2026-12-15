@@ -59,6 +59,11 @@ pub struct Parameters {
 	/// the codec ID (FFmpeg's `bits_per_raw_sample`): e.g. 24 for 24-bit FLAC,
 	/// which decodes to S32. `None` = unknown / not applicable.
 	pub bits_per_sample: Option<u8>,
+	/// HDR static metadata the container declares for a video stream
+	/// (Matroska `MasteringMetadata` / `MaxCLL`, MP4 `mdcv` / `clli`):
+	/// FFmpeg's stream side data of those types. Decoders attach it to
+	/// every frame unless the bitstream carries its own.
+	pub hdr: crate::core::HdrMetadata,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +121,7 @@ impl Stream {
 				pixel_format: Some(pixel_format.to_string()),
 				extradata: Vec::new(),
 				bits_per_sample: None,
+				hdr: crate::core::HdrMetadata::default(),
 			},
 			metadata: Metadata::default(),
 		}
@@ -138,6 +144,7 @@ impl Stream {
 				pixel_format: None,
 				extradata: Vec::new(),
 				bits_per_sample: None,
+				hdr: crate::core::HdrMetadata::default(),
 			},
 			metadata: Metadata::default(),
 		}

@@ -15,9 +15,29 @@ pub struct VideoState {
 	pub pixel: video::Pixel,
 	pub reorder: Vec<VideoFrame>,
 	pub has_keyframe: bool,
+	/// The stream's HDR metadata from the container
+	/// ([`crate::core::Parameters::hdr`]), attached to each decoded frame
+	/// where the bitstream has none of its own.
+	pub hdr: crate::core::HdrMetadata,
 
 	pub codec_state: CodecState,
 	pub private: CodecPrivate,
+}
+
+impl VideoState {
+	/// Gives each video frame the stream's HDR metadata where the
+	/// bitstream gave it none (field by field: FFmpeg attaches the
+	/// container's side data and lets in-band side data replace it).
+	pub fn attach_hdr(&self, frames: &mut [crate::core::Frame]) {
+		if self.hdr.is_empty() {
+			return;
+		}
+		for frame in frames {
+			if let crate::core::Frame::Video(v) = frame {
+				v.hdr = v.hdr.or(self.hdr);
+			}
+		}
+	}
 }
 
 /// Codec-private decoder/encoder state (FFmpeg's `priv_data`).

@@ -495,6 +495,7 @@ pub fn make_stream(
 				pixel_format: None,
 				extradata: Vec::new(),
 				bits_per_sample: None,
+				hdr: crate::core::HdrMetadata::default(),
 			},
 			metadata: Default::default(),
 		},

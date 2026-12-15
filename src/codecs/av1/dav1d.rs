@@ -27,6 +27,10 @@ use rav1d::src::lib::{
 	dav1d_get_picture, dav1d_open, dav1d_picture_unref, dav1d_send_data,
 };
 
+use crate::core::{
+	ContentLight, DisplayPrimaries, HdrMetadata, LuminanceRange, MasteringDisplay, Ratio,
+};
+
 const EAGAIN: i32 = -libc::EAGAIN;
 
 /// Chroma layout of a decoded picture.
@@ -51,6 +55,9 @@ pub struct Picture {
 	pub keyframe: bool,
 	/// Presentation timestamp handed in with the data, if any.
 	pub timestamp: i64,
+	/// HDR metadata OBUs in effect (dav1d attaches the latest ones to
+	/// every picture until new ones arrive).
+	pub hdr: HdrMetadata,
 }
 
 pub struct Context {
@@ -208,7 +215,43 @@ fn copy_picture(pic: &Dav1dPicture) -> Picture {
 		let hdr = unsafe { h.as_ref() };
 		hdr.frame_type == rav1d::include::dav1d::headers::DAV1D_FRAME_TYPE_KEY
 	});
-	Picture { width, height, bit_depth, layout, data, keyframe, timestamp: pic.m.timestamp }
+	Picture {
+		width,
+		height,
+		bit_depth,
+		layout,
+		data,
+		keyframe,
+		timestamp: pic.m.timestamp,
+		hdr: hdr_of(pic),
+	}
+}
+
+/// The picture's `METADATA_TYPE_HDR_CLL` / `HDR_MDCV` (AV1 §5.8.3-5.8.4),
+/// in the fixed-point units AV1 codes them in, as FFmpeg's `libdav1d.c`
+/// exports them: chromaticity 0.16, max luminance 24.8, min 18.14.
+fn hdr_of(pic: &Dav1dPicture) -> HdrMetadata {
+	let content_light = pic.content_light.map(|p| {
+		// SAFETY: the metadata lives as long as the picture reference.
+		let c = unsafe { p.as_ref() };
+		ContentLight { max_cll: c.max_content_light_level, max_fall: c.max_frame_average_light_level }
+	});
+	let mastering_display = pic.mastering_display.map(|p| {
+		// SAFETY: as above.
+		let m = unsafe { p.as_ref() };
+		let xy = |c: [u16; 2]| c.map(|v| Ratio::new(u32::from(v), 1 << 16));
+		MasteringDisplay {
+			primaries: Some(DisplayPrimaries {
+				rgb: m.primaries.map(xy),
+				white_point: xy(m.white_point),
+			}),
+			luminance: Some(LuminanceRange {
+				max: Ratio::new(m.max_luminance, 1 << 8),
+				min: Ratio::new(m.min_luminance, 1 << 14),
+			}),
+		}
+	});
+	HdrMetadata { mastering_display, content_light }
 }
 
 impl Drop for Context {

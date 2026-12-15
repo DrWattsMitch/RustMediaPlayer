@@ -334,6 +334,7 @@ impl MkvMuxer {
 				if let Some(fourcc) = track.codec.colour_space {
 					ebml::put_element(v, id::COLOUR_SPACE, &fourcc);
 				}
+				super::tracks::put_colour(v, &p.hdr);
 			}),
 			StreamKind::Audio => ebml::put_master(&mut e, id::AUDIO, |a| {
 				let rate = if p.codec.id == "opus" { 48_000 } else { p.sample_rate.unwrap_or(0) };

@@ -17,6 +17,7 @@ pub mod opus;
 pub mod pcm;
 pub mod raw;
 pub mod resilience;
+pub mod sei;
 pub mod subtitle;
 pub mod threading;
 pub mod vorbis;

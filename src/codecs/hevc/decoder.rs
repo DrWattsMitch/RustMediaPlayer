@@ -12,8 +12,9 @@ use super::ps::{Layout, MAX_PPS, MAX_SPS, Pps, Sps};
 use super::slice::{self, SliceHeader, SliceType, is_idr, is_irap, nal};
 use super::wpp::{self, Workspaces};
 use crate::codecs::h264::nal::{split_annex_b, split_length_prefixed};
+use crate::codecs::sei::HdrSei;
 use crate::codecs::threading::WorkerPool;
-use crate::core::Time;
+use crate::core::{HdrMetadata, Time};
 
 /// A picture in display order, cropped.
 #[derive(Debug, Clone)]
@@ -29,6 +30,8 @@ pub struct OutputPicture {
 	pub data: Vec<u8>,
 	pub pts: Option<Time>,
 	pub keyframe: bool,
+	/// HDR metadata from SEI in effect for this picture (empty if none).
+	pub hdr: HdrMetadata,
 }
 
 /// A picture bumped for output in packet `at`.
@@ -38,6 +41,7 @@ struct PendingOutput {
 	crop: [u32; 4],
 	pts: Option<Time>,
 	keyframe: bool,
+	hdr: HdrMetadata,
 }
 
 /// Recycled buffers for pictures published while they decode.
@@ -54,6 +58,7 @@ struct DpbEntry {
 	pts: Option<Time>,
 	keyframe: bool,
 	crop: [u32; 4],
+	hdr: HdrMetadata,
 }
 
 /// One slice segment of the current picture, kept until the picture is
@@ -98,6 +103,8 @@ pub struct HevcDecoderState {
 	/// NoRaslOutputFlag of the last IRAP picture.
 	no_rasl_output: bool,
 	active_sps: Option<Arc<Sps>>,
+	/// Mastering display / content light level SEI and their persistence.
+	hdr_sei: HdrSei,
 	/// Last independent slice header of the current picture.
 	prev_header: Option<SliceHeader>,
 	/// Bumped pictures, waiting for their picture job and the output delay.
@@ -153,6 +160,7 @@ impl Default for HevcDecoderState {
 			first_picture: true,
 			no_rasl_output: true,
 			active_sps: None,
+			hdr_sei: HdrSei::default(),
 			prev_header: None,
 			pending_out: VecDeque::new(),
 			out: Vec::new(),
@@ -276,6 +284,7 @@ impl HevcDecoderState {
 			self.retire_one();
 		}
 		self.first_picture = true;
+		self.hdr_sei.reset();
 	}
 
 	/// Crops the bumped pictures whose output delay has passed (all of
@@ -290,14 +299,16 @@ impl HevcDecoderState {
 			if !all && p.at + delay >= self.packets {
 				break;
 			}
-			let PendingOutput { frame: f, crop, pts, keyframe, .. } =
+			let PendingOutput { frame: f, crop, pts, keyframe, hdr, .. } =
 				self.pending_out.pop_front().expect("front");
 			let frame = f.wait_done();
 			let ready = f.output.lock().unwrap_or_else(|e| e.into_inner()).take();
-			self.out.push(match ready {
+			let mut picture = match ready {
 				Some(data) => output_picture(frame, crop, data, pts, keyframe),
 				None => crop_output(frame, crop, pts, keyframe),
-			});
+			};
+			picture.hdr = hdr;
+			self.out.push(picture);
 		}
 		// Count the damage of finished jobs.
 		while self.in_flight.front().is_some_and(|f| f.done().is_some()) {
@@ -337,6 +348,10 @@ impl HevcDecoderState {
 				let id = pps.id;
 				self.layouts[id] = Some(Arc::new(layout));
 				self.pps[id] = Some(Arc::new(pps));
+			}
+			nal::PREFIX_SEI => {
+				let rbsp = unescape_with_positions(data).0;
+				self.hdr_sei.parse(rbsp.get(2..).unwrap_or_default());
 			}
 			nal::EOS | nal::EOB => {
 				self.finish_picture();
@@ -424,6 +439,8 @@ impl HevcDecoderState {
 			self.no_rasl_output =
 				is_idr(t) || (nal::BLA_W_LP..=nal::BLA_N_LP).contains(&t) || self.first_picture;
 		}
+		// SEI metadata lasts for the coded video sequence (D.3.28, D.3.35).
+		let hdr = self.hdr_sei.start_picture(is_irap(t) && self.no_rasl_output);
 		// POC (8.3.1).
 		let max_lsb = 1i32 << sps.log2_max_poc_lsb;
 		let lsb = sh.poc_lsb as i32;
@@ -537,6 +554,7 @@ impl HevcDecoderState {
 			pts,
 			keyframe: is_irap(t),
 			crop: sps.crop,
+			hdr,
 		});
 		let dpb_index = self.dpb.len() - 1;
 		// C.5.2.2 bumping before decoding the current picture.
@@ -681,6 +699,7 @@ impl HevcDecoderState {
 			crop: e.crop,
 			pts: e.pts,
 			keyframe: e.keyframe,
+			hdr: e.hdr,
 		});
 		if !e.short_ref && !e.long_ref {
 			self.dpb.remove(k);
@@ -918,6 +937,7 @@ fn output_picture(
 		data,
 		pts,
 		keyframe,
+		hdr: HdrMetadata::default(),
 	}
 }
 

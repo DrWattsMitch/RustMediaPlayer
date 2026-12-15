@@ -304,6 +304,7 @@ mod tests {
 			pixel_format: None,
 			extradata: extradata.to_vec(),
 			bits_per_sample: None,
+			hdr: crate::core::HdrMetadata::default(),
 		};
 		let mut st = dec.create_state(&params);
 		let mut p = Packet::new(StreamId(0), data.to_vec());

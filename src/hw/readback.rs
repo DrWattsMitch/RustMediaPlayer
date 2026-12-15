@@ -4,7 +4,8 @@ use std::sync::Mutex;
 
 use super::{GpuFrame, HwDecoder};
 use crate::core::{
-	self, CodecPrivate, CodecState, DecodeOut, Frame, Packet, Parameters, State, VideoState, video,
+	self, CodecPrivate, CodecState, DecodeOut, Frame, HdrMetadata, Packet, Parameters, State,
+	VideoState, video,
 };
 use crate::message::{Message, Result};
 
@@ -23,11 +24,26 @@ impl ReadbackDecoder {
 		Self { inner: Mutex::new(decoder) }
 	}
 
-	fn run(&self, f: impl FnOnce(&mut dyn HwDecoder) -> Result<Vec<GpuFrame>>) -> Result<DecodeOut> {
+	fn run(
+		&self,
+		state: &State,
+		f: impl FnOnce(&mut dyn HwDecoder) -> Result<Vec<GpuFrame>>,
+	) -> Result<DecodeOut> {
+		let stream_hdr = match state {
+			State::Video(v) => v.hdr,
+			_ => HdrMetadata::default(),
+		};
 		let mut guard = self.inner.lock().map_err(|_| Message::Codec("hardware decoder poisoned"))?;
 		let frames = f(guard.as_mut())?;
-		let value =
-			frames.iter().map(|f| f.download().map(Frame::Video)).collect::<Result<Vec<_>>>()?;
+		let value = frames
+			.iter()
+			.map(|f| {
+				f.download().map(|mut v| {
+					v.hdr = v.hdr.or(stream_hdr);
+					Frame::Video(v)
+				})
+			})
+			.collect::<Result<Vec<_>>>()?;
 		Ok(DecodeOut { value })
 	}
 }
@@ -40,6 +56,7 @@ impl core::Decoder for ReadbackDecoder {
 			pixel: video::Pixel::default(),
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState {
 				extradata: parameters.extradata.clone(),
 				pts: None,
@@ -50,11 +67,11 @@ impl core::Decoder for ReadbackDecoder {
 		})
 	}
 
-	fn decode(&self, _state: &mut State, packet: Packet) -> Result<DecodeOut> {
-		self.run(|d| d.decode(&packet))
+	fn decode(&self, state: &mut State, packet: Packet) -> Result<DecodeOut> {
+		self.run(state, |d| d.decode(&packet))
 	}
 
-	fn flush(&self, _state: &mut State) -> Result<DecodeOut> {
-		self.run(|d| d.flush())
+	fn flush(&self, state: &mut State) -> Result<DecodeOut> {
+		self.run(state, |d| d.flush())
 	}
 }

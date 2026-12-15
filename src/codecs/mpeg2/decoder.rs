@@ -548,6 +548,7 @@ impl core::Decoder for Mpeg2Decoder {
 			pixel: video::Pixel { depth: 8, format: video::PixelFormat::YUV420 },
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState {
 				extradata: parameters.extradata.clone(),
 				pts: None,
@@ -569,7 +570,9 @@ impl core::Decoder for Mpeg2Decoder {
 			return Err(Message::Codec("mpeg2 decoder state missing"));
 		};
 		let pictures = dec.decode(&packet.data, packet.pts)?;
-		Ok(DecodeOut { value: to_frames(video, pictures) })
+		let mut frames = to_frames(video, pictures);
+		video.attach_hdr(&mut frames);
+		Ok(DecodeOut { value: frames })
 	}
 
 	fn flush(&self, state: &mut State) -> Result<DecodeOut> {
@@ -578,6 +581,8 @@ impl core::Decoder for Mpeg2Decoder {
 			CodecPrivate::Mpeg2(dec) => dec.flush(),
 			_ => Vec::new(),
 		};
-		Ok(DecodeOut { value: to_frames(video, pictures) })
+		let mut frames = to_frames(video, pictures);
+		video.attach_hdr(&mut frames);
+		Ok(DecodeOut { value: frames })
 	}
 }

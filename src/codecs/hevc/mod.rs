@@ -83,7 +83,10 @@ fn to_frames(video: &mut VideoState, pictures: Vec<OutputPicture>) -> Vec<Frame>
 			video.pixel = pixel.clone();
 			video.has_keyframe |= p.keyframe;
 			let key = if p.keyframe { Keyframe::Key } else { Keyframe::NonKey };
-			Frame::Video(VideoFrame::from_packed(p.data, p.width, p.height, pixel, key, p.pts))
+			Frame::Video(
+				VideoFrame::from_packed(p.data, p.width, p.height, pixel, key, p.pts)
+					.with_hdr(p.hdr.or(video.hdr)),
+			)
 		})
 		.collect()
 }
@@ -96,6 +99,7 @@ impl core::Decoder for HevcDecoder {
 			pixel: video::Pixel { depth: 8, format: video::PixelFormat::YUV420 },
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState {
 				extradata: parameters.extradata.clone(),
 				pts: None,

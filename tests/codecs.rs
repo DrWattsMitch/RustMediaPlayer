@@ -65,3 +65,6 @@ mod vp8_decoder_test;
 
 #[path = "codecs/resolver_test.rs"]
 mod resolver_test;
+
+#[path = "codecs/hdr_metadata_test.rs"]
+mod hdr_metadata_test;

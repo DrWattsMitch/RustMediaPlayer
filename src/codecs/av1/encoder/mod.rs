@@ -569,6 +569,7 @@ impl core::Encoder for Av1Encoder {
 			pixel: Pixel { depth: 8, format: PixelFormat::YUV420 },
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState {
 				extradata: enc.as_ref().map(Av1EncoderState::av1c).unwrap_or_default(),
 				pts: None,

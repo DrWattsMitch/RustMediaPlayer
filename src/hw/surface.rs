@@ -4,7 +4,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use crate::core::{Keyframe, Time, VideoFrame};
+use crate::core::{HdrMetadata, Keyframe, Time, VideoFrame};
 use crate::message::{Message, Result};
 
 /// A platform object pointer (`CVPixelBufferRef`, `ID3D11Texture2D*`,
@@ -168,6 +168,10 @@ pub struct GpuFrame {
 	/// The bitstream was damaged and the backend concealed this picture.
 	pub corrupt: bool,
 	pub color: ColorInfo,
+	/// HDR static metadata for this picture (see
+	/// [`crate::core::frame::video::hdr`]). Backends that report it fill it
+	/// in; [`crate::hw::ReadbackDecoder`] falls back to the stream's.
+	pub hdr: HdrMetadata,
 	texture: Arc<dyn GpuTexture>,
 }
 
@@ -188,6 +192,7 @@ impl GpuFrame {
 			keyframe,
 			corrupt: false,
 			color: ColorInfo::default(),
+			hdr: HdrMetadata::default(),
 			texture,
 		}
 	}
@@ -208,6 +213,7 @@ impl GpuFrame {
 		frame.pts = self.pts;
 		frame.keyframe = self.keyframe;
 		frame.corrupt |= self.corrupt;
+		frame.hdr = self.hdr.or(frame.hdr);
 		Ok(frame)
 	}
 

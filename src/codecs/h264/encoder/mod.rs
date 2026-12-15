@@ -1048,6 +1048,7 @@ impl core::Encoder for H264Encoder {
 			pixel: Pixel { depth: 8, format: PixelFormat::YUV420 },
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState {
 				extradata: enc.as_ref().map(H264EncoderState::avcc).unwrap_or_default(),
 				pts: None,

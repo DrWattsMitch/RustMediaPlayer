@@ -677,6 +677,7 @@ impl core::Encoder for Vp9Encoder {
 			pixel: Pixel { depth: 8, format: PixelFormat::YUV420 },
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState { extradata: Vec::new(), pts: None, dts: None, last_pts: None },
 			private: enc.map_or(CodecPrivate::None, |e| CodecPrivate::Vp9Encoder(Box::new(e))),
 		})

@@ -20,10 +20,11 @@ use super::nal::{self, AvcConfig, Nal, kind};
 use super::params::{self, MAX_PPS, MAX_SPS, Pps, Sps};
 use super::recon::{Pixel, Plane};
 use super::slice::{self, SliceHeader, SliceType};
+use crate::codecs::sei::HdrSei;
 use crate::codecs::threading::{self, WorkerPool};
 use crate::core::{
-	self, CodecPrivate, CodecState, DecodeOut, Frame as OutFrame, FrameBuffer, Keyframe, Packet,
-	Parameters, PlaneRef, State, Time, VideoFrame, VideoState, video,
+	self, CodecPrivate, CodecState, DecodeOut, Frame as OutFrame, FrameBuffer, HdrMetadata, Keyframe,
+	Packet, Parameters, PlaneRef, State, Time, VideoFrame, VideoState, video,
 };
 use crate::message::{Message, Result};
 
@@ -49,6 +50,7 @@ struct Current<T: Pixel> {
 	/// (top, bottom) field order counts (a field's own count twice).
 	poc_fields: (i32, i32),
 	pts: Option<Time>,
+	hdr: HdrMetadata,
 	all_intra: bool,
 	slices: Vec<SliceJob<T>>,
 	/// The second field of the pending first field.
@@ -79,6 +81,8 @@ struct Common {
 	prev_ref_frame_num: u32,
 	prev_had_mmco5: bool,
 	next_id: u32,
+	/// Mastering display / content light level SEI and their persistence.
+	hdr_sei: HdrSei,
 	damaged_slices: u64,
 	unsupported: Option<&'static str>,
 	/// Frame threads (FFmpeg `-threads` with `thread_type=frame`); 1 decodes
@@ -148,6 +152,7 @@ impl Default for H264DecoderState {
 				prev_ref_frame_num: 0,
 				prev_had_mmco5: false,
 				next_id: 0,
+				hdr_sei: HdrSei::default(),
 				damaged_slices: 0,
 				unsupported: None,
 				threads: 1,
@@ -178,6 +183,8 @@ pub struct DecodedPicture {
 	pub planes: [PlaneRef; 3],
 	pub pts: Option<Time>,
 	pub keyframe: bool,
+	/// HDR metadata from SEI in effect for this picture (empty if none).
+	pub hdr: HdrMetadata,
 }
 
 impl DecodedPicture {
@@ -209,6 +216,7 @@ impl DecodedPicture {
 			if self.keyframe { Keyframe::Key } else { Keyframe::NonKey },
 			self.pts,
 		)
+		.with_hdr(self.hdr)
 	}
 }
 
@@ -238,8 +246,13 @@ impl H264DecoderState {
 				let _ = s.common.handle_param_set(nal);
 			}
 		} else if nal::is_annex_b(extradata) {
-			for nal in nal::split_annex_b(extradata) {
-				let _ = s.common.handle_param_set(nal);
+			for raw in nal::split_annex_b(extradata) {
+				match Nal::parse(raw) {
+					Some(n) if n.kind == kind::SEI => s.common.hdr_sei.parse(&n.rbsp),
+					_ => {
+						let _ = s.common.handle_param_set(raw);
+					}
+				}
 			}
 		}
 		s.sync();
@@ -277,6 +290,7 @@ impl H264DecoderState {
 		c.poc = PocState::default();
 		c.prev_ref_frame_num = 0;
 		c.prev_had_mmco5 = false;
+		c.hdr_sei.reset();
 		self.sync();
 	}
 
@@ -301,6 +315,7 @@ impl H264DecoderState {
 				kind::SPS | kind::PPS => {
 					self.common.handle_param_set(raw);
 				}
+				kind::SEI => self.common.hdr_sei.parse(&nal.rbsp),
 				kind::SLICE | kind::IDR => {
 					if self.handle_slice(nal, pts, &mut out).is_ok() {
 						decoded_slice = true;
@@ -572,12 +587,16 @@ impl<T: Pixel> Engine<T> {
 		}
 		let fields = c.poc.compute(sps, h, c.prev_had_mmco5);
 		let poc = fields.0.min(fields.1);
+		// SEI metadata lasts for the coded video sequence (D.2.29, D.2.31).
+		// A second field joins its first field's picture.
+		let hdr = if second { HdrMetadata::default() } else { c.hdr_sei.start_picture(h.idr) };
 		self.current = Some(Box::new(Current {
 			sps: sps.clone(),
 			header: h.clone(),
 			poc,
 			poc_fields: fields,
 			pts,
+			hdr,
 			all_intra: true,
 			slices: Vec::new(),
 			second,
@@ -619,7 +638,7 @@ impl<T: Pixel> Engine<T> {
 		let Some(cur) = self.current.take() else {
 			return;
 		};
-		let Current { sps, header, poc, poc_fields, pts, all_intra, slices, second } = *cur;
+		let Current { sps, header, poc, poc_fields, pts, hdr, all_intra, slices, second } = *cur;
 		let parity = header.parity();
 		let part =
 			Part { parity, poc, field_poc: [poc_fields.0, poc_fields.1], mbaff: header.mbaff, slices };
@@ -653,6 +672,7 @@ impl<T: Pixel> Engine<T> {
 					data,
 					pts,
 					keyframe: header.idr || all_intra,
+					hdr,
 					non_existing: false,
 					field_coded: header.field_pic,
 				})
@@ -1053,6 +1073,7 @@ fn crop<T: Pixel>(pic: &Picture<T>, sps: &Sps) -> DecodedPicture {
 		planes,
 		pts: pic.pts,
 		keyframe: pic.keyframe,
+		hdr: pic.hdr,
 	}
 }
 
@@ -1084,7 +1105,10 @@ fn to_frames(video: &mut VideoState, pics: Vec<DecodedPicture>) -> Vec<OutFrame>
 			if p.keyframe {
 				video.has_keyframe = true;
 			}
-			OutFrame::Video(p.into_frame())
+			let stream = video.hdr;
+			let mut frame = p.into_frame();
+			frame.hdr = frame.hdr.or(stream);
+			OutFrame::Video(frame)
 		})
 		.collect()
 }
@@ -1098,6 +1122,7 @@ impl core::Decoder for H264Decoder {
 			pixel: video::Pixel { depth: 8, format: video::PixelFormat::YUV420 },
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState {
 				extradata: parameters.extradata.clone(),
 				pts: None,

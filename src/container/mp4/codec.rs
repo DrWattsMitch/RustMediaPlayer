@@ -9,7 +9,9 @@
 use super::boxes::{BoxIter, FourCC, Put, find, full_box, write_box, write_full_box};
 use crate::codecs::flac::StreamInfo;
 use crate::codecs::opus::OpusHead;
-use crate::core::StreamKind;
+use crate::core::{
+	ContentLight, DisplayPrimaries, HdrMetadata, LuminanceRange, MasteringDisplay, Ratio, StreamKind,
+};
 use crate::io::ByteCursor;
 use crate::message::{Message, Result};
 
@@ -25,6 +27,8 @@ pub struct CodecInfo {
 	pub bitrate: Option<u32>,
 	/// Bits per decoded sample when the codec configuration says (ALAC).
 	pub bits_per_sample: Option<u8>,
+	/// `mdcv` / `clli` (or the older VP9 `SmDm` / `CoLL`).
+	pub hdr: HdrMetadata,
 }
 
 /// MPEG-4 Systems object type indications (ISO/IEC 14496-1, Table 5).
@@ -94,7 +98,61 @@ fn parse_visual_entry(format: &FourCC, entry: &[u8]) -> Result<CodecInfo> {
 	if let Some(btrt) = find(children, b"btrt") {
 		info.bitrate = info.bitrate.or(parse_btrt(btrt));
 	}
+	info.hdr = parse_hdr_boxes(children);
 	Ok(info)
+}
+
+/// HDR boxes of a visual sample entry (FFmpeg `mov_read_mdcv`,
+/// `mov_read_clli`, `mov_read_smdm`, `mov_read_coll`). The ISO boxes
+/// (`mdcv`, `clli`; ISO/IEC 23001-8 / 14496-12) win over the older
+/// VP9-in-ISOBMFF full boxes (`SmDm`, `CoLL`; 0.16 / 24.8 / 18.14 fixed
+/// point, primaries in R, G, B order). Boxes of the wrong size are ignored.
+pub fn parse_hdr_boxes(children: &[u8]) -> HdrMetadata {
+	let smdm = || {
+		let (version, _, b) = full_box(find(children, b"SmDm")?).ok()?;
+		if version != 0 || b.len() < 24 {
+			return None;
+		}
+		let u16_at = |i: usize| u32::from(u16::from_be_bytes([b[i], b[i + 1]]));
+		let u32_at = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+		let xy = |i: usize| [Ratio::new(u16_at(i), 1 << 16), Ratio::new(u16_at(i + 2), 1 << 16)];
+		Some(MasteringDisplay {
+			primaries: Some(DisplayPrimaries { rgb: [xy(0), xy(4), xy(8)], white_point: xy(12) }),
+			luminance: Some(LuminanceRange {
+				max: Ratio::new(u32_at(16), 1 << 8),
+				min: Ratio::new(u32_at(20), 1 << 14),
+			}),
+		})
+	};
+	let coll = || {
+		let (version, _, b) = full_box(find(children, b"CoLL")?).ok()?;
+		if version != 0 { None } else { ContentLight::from_bytes(b) }
+	};
+	let mdcv = find(children, b"mdcv")
+		.filter(|b| b.len() == MasteringDisplay::ST2086_LEN)
+		.and_then(MasteringDisplay::from_st2086);
+	let clli = find(children, b"clli").filter(|b| b.len() == 4).and_then(ContentLight::from_bytes);
+	HdrMetadata { mastering_display: mdcv.or_else(smdm), content_light: clli.or_else(coll) }
+}
+
+/// Writes `clli` and `mdcv` for `hdr` (FFmpeg `mov_write_clli_tag`,
+/// `mov_write_mdcv_tag`), values rescaled to 1/50000 and 1/10000.
+fn write_hdr_boxes(out: &mut Vec<u8>, hdr: &HdrMetadata) -> Result<()> {
+	if let Some(c) = &hdr.content_light {
+		write_box(out, b"clli", |out| {
+			out.put(&c.to_bytes());
+			Ok(())
+		})?;
+	}
+	// FFmpeg writes `mdcv` only when both halves are known.
+	if let Some(m) = hdr.mastering_display.filter(|m| m.primaries.is_some() && m.luminance.is_some())
+	{
+		write_box(out, b"mdcv", |out| {
+			out.put(&m.to_st2086());
+			Ok(())
+		})?;
+	}
+	Ok(())
 }
 
 fn parse_audio_entry(format: &FourCC, entry: &[u8]) -> Result<CodecInfo> {
@@ -339,6 +397,7 @@ pub struct EntryParams<'a> {
 	pub avg_bitrate: u32,
 	pub max_bitrate: u32,
 	pub buffer_size: u32,
+	pub hdr: HdrMetadata,
 }
 
 /// Codecs the MP4 muxer can describe.
@@ -396,10 +455,11 @@ fn write_visual_entry(out: &mut Vec<u8>, p: &EntryParams) -> Result<()> {
 				write_box(out, config, |out| {
 					out.put(extradata);
 					Ok(())
-				})
+				})?;
 			}
-			None => write_esds(out, p, oti::MPEG4_VISUAL, 0x04),
+			None => write_esds(out, p, oti::MPEG4_VISUAL, 0x04)?,
 		}
+		write_hdr_boxes(out, &p.hdr)
 	})
 }
 
@@ -522,6 +582,7 @@ mod tests {
 			avg_bitrate: 128_000,
 			max_bitrate: 130_000,
 			buffer_size: 1024,
+			hdr: HdrMetadata::default(),
 		};
 		let mut out = Vec::new();
 		write_stsd(&mut out, &params).unwrap();
@@ -532,5 +593,43 @@ mod tests {
 		assert_eq!(info.channels, Some(2));
 		assert_eq!(info.extradata, vec![0x12, 0x10]);
 		assert_eq!(info.bitrate, Some(128_000));
+	}
+
+	#[test]
+	fn hdr_boxes() {
+		let full = |kind: &[u8; 4], body: &[u8]| {
+			let mut b = ((body.len() + 12) as u32).to_be_bytes().to_vec();
+			b.extend_from_slice(kind);
+			b.extend_from_slice(&[0, 0, 0, 0]);
+			b.extend_from_slice(body);
+			b
+		};
+		// VP9's SmDm / CoLL: R, G, B in 0.16, luminance 24.8 / 18.14.
+		let mut smdm = Vec::new();
+		for v in [44564u16, 20972, 17367, 45220, 9830, 3932, 20493, 21561] {
+			smdm.extend_from_slice(&v.to_be_bytes());
+		}
+		smdm.extend_from_slice(&(1000u32 << 8).to_be_bytes());
+		smdm.extend_from_slice(&82u32.to_be_bytes());
+		let mut children = full(b"SmDm", &smdm);
+		children.extend(full(b"CoLL", &[0x03, 0xE8, 0x01, 0x90]));
+		let hdr = parse_hdr_boxes(&children);
+		let m = hdr.mastering_display.unwrap();
+		assert_eq!(m.primaries.unwrap().rgb[0][0], Ratio::new(44564, 1 << 16));
+		assert_eq!(m.luminance.unwrap().max.to_f64(), 1000.0);
+		assert_eq!(hdr.content_light.unwrap().max_fall, 400);
+		// mdcv / clli win; a clli of the wrong size is ignored.
+		let mut both = Vec::new();
+		let mut out = Vec::new();
+		write_hdr_boxes(&mut out, &hdr).unwrap();
+		both.extend(&out);
+		both.extend(&children);
+		assert_eq!(parse_hdr_boxes(&both).mastering_display.unwrap().to_st2086(), m.to_st2086());
+		assert_eq!(
+			parse_hdr_boxes(&both).mastering_display.unwrap().primaries.unwrap().rgb[0][0].den,
+			50_000
+		);
+		let bad = [0, 0, 0, 11, b'c', b'l', b'l', b'i', 1, 2, 3];
+		assert!(parse_hdr_boxes(&bad).content_light.is_none());
 	}
 }

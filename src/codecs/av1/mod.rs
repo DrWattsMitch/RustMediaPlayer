@@ -248,7 +248,7 @@ fn to_frames(pictures: Vec<Picture>, base: Option<TimeBase>) -> Vec<Frame> {
 			let pts = base.filter(|_| p.timestamp >= 0).map(|b| Time::new(p.timestamp as u64, b));
 			let key = if p.keyframe { Keyframe::Key } else { Keyframe::NonKey };
 			let (w, h, pixel) = (p.width as u32, p.height as u32, pixel_of(&p));
-			Frame::Video(VideoFrame::from_packed(p.data, w, h, pixel, key, pts))
+			Frame::Video(VideoFrame::from_packed(p.data, w, h, pixel, key, pts).with_hdr(p.hdr))
 		})
 		.collect()
 }
@@ -328,6 +328,7 @@ impl core::Decoder for Av1Decoder {
 			pixel: video::Pixel { depth: 8, format: video::PixelFormat::YUV420 },
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState {
 				extradata: parameters.extradata.clone(),
 				pts: None,
@@ -349,8 +350,9 @@ impl core::Decoder for Av1Decoder {
 		let CodecPrivate::Av1(dec) = &mut video.private else {
 			return Err(Message::Codec("av1 decoder state missing"));
 		};
-		let frames = dec.decode_resilient(&packet)?;
+		let mut frames = dec.decode_resilient(&packet)?;
 		note_shape(video, &frames);
+		video.attach_hdr(&mut frames);
 		Ok(DecodeOut { value: frames })
 	}
 
@@ -359,8 +361,9 @@ impl core::Decoder for Av1Decoder {
 		let CodecPrivate::Av1(dec) = &mut video.private else {
 			return Ok(DecodeOut { value: Vec::new() });
 		};
-		let frames = dec.drain_resilient()?;
+		let mut frames = dec.drain_resilient()?;
 		note_shape(video, &frames);
+		video.attach_hdr(&mut frames);
 		Ok(DecodeOut { value: frames })
 	}
 }

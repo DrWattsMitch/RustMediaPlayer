@@ -29,6 +29,7 @@ pub fn video_state(params: &Parameters) -> State {
 		pixel,
 		reorder: Vec::new(),
 		has_keyframe: false,
+		hdr: params.hdr,
 		codec_state,
 		private: CodecPrivate::None,
 	})

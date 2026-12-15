@@ -105,6 +105,7 @@ pub mod nal {
 	pub const AUD: u8 = 35;
 	pub const EOS: u8 = 36;
 	pub const EOB: u8 = 37;
+	pub const PREFIX_SEI: u8 = 39;
 }
 
 pub fn is_irap(t: u8) -> bool {

@@ -287,6 +287,7 @@ fn interlaced_h264_is_refused() {
 		pixel_format: None,
 		extradata: Vec::new(),
 		bits_per_sample: None,
+		hdr: crate::core::HdrMetadata::default(),
 	};
 	params.extradata = bitstream::annex_b(nals.into_iter().filter(|n| matches!(n[0] & 0x1F, 7 | 8)));
 	let config = HwStreamConfig::from_parameters(&params).unwrap();

@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::io;
 
 use super::format::Pixel;
+use super::hdr::HdrMetadata;
 use crate::core::frame::buffer::FrameBuffer;
 use crate::core::time::Time;
 
@@ -139,6 +140,10 @@ pub struct VideoFrame {
 	/// and concealed it instead (FFmpeg's `AV_FRAME_FLAG_CORRUPT`); see
 	/// [`crate::codecs::resilience`].
 	pub corrupt: bool,
+	/// HDR static metadata (mastering display, content light level) in
+	/// effect for this picture: FFmpeg's frame side data of those types.
+	/// Empty for SDR streams. See [`super::hdr`].
+	pub hdr: HdrMetadata,
 	planes: [Option<PlaneRef>; MAX_PLANES],
 	/// The packed bytes the frame was built from, if it was.
 	packed: Option<FrameBuffer>,
@@ -168,7 +173,17 @@ impl VideoFrame {
 			*slot = PlaneRef::new(data.clone(), at, row_bytes, row_bytes, rows);
 			at = at.saturating_add(row_bytes * rows);
 		}
-		Self { width, height, pixel, keyframe, pts, corrupt: false, planes, packed: Some(data) }
+		Self {
+			width,
+			height,
+			pixel,
+			keyframe,
+			pts,
+			corrupt: false,
+			hdr: HdrMetadata::default(),
+			planes,
+			packed: Some(data),
+		}
 	}
 
 	/// A frame over existing planes (a decoder's reference picture, a GPU
@@ -186,7 +201,23 @@ impl VideoFrame {
 		for (slot, plane) in slots.iter_mut().zip(planes) {
 			*slot = Some(plane);
 		}
-		Self { width, height, pixel, keyframe, pts, corrupt: false, planes: slots, packed: None }
+		Self {
+			width,
+			height,
+			pixel,
+			keyframe,
+			pts,
+			corrupt: false,
+			hdr: HdrMetadata::default(),
+			planes: slots,
+			packed: None,
+		}
+	}
+
+	/// The frame with `hdr` attached (builder form).
+	pub fn with_hdr(mut self, hdr: HdrMetadata) -> Self {
+		self.hdr = hdr;
+		self
 	}
 
 	pub fn plane_count(&self) -> usize {

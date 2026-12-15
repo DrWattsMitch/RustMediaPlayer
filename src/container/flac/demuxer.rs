@@ -142,6 +142,7 @@ impl FlacDemuxer {
 				pixel_format: None,
 				extradata: info.to_bytes().to_vec(),
 				bits_per_sample: Some(info.bits_per_sample),
+				hdr: crate::core::HdrMetadata::default(),
 			},
 			metadata: Metadata::default(),
 		};

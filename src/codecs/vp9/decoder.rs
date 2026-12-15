@@ -1720,6 +1720,7 @@ impl core::Decoder for Vp9Decoder {
 			pixel: video::Pixel { depth: 8, format: video::PixelFormat::YUV420 },
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState {
 				extradata: parameters.extradata.clone(),
 				pts: None,
@@ -1740,7 +1741,8 @@ impl core::Decoder for Vp9Decoder {
 		let CodecPrivate::Vp9(dec) = &mut video.private else {
 			return Err(Message::Codec("vp9 decoder state missing"));
 		};
-		let frames = dec.decode_resilient(&packet)?;
+		let mut frames = dec.decode_resilient(&packet)?;
+		video.attach_hdr(&mut frames);
 		for frame in &frames {
 			if let Frame::Video(v) = frame {
 				if !v.corrupt {
@@ -1762,7 +1764,8 @@ impl core::Decoder for Vp9Decoder {
 			return Ok(DecodeOut { value: Vec::new() });
 		};
 		// Pictures still in the frame-threading output delay.
-		let frames = dec.queued_frames(true)?;
+		let mut frames = dec.queued_frames(true)?;
+		video.attach_hdr(&mut frames);
 		Ok(DecodeOut { value: frames })
 	}
 }

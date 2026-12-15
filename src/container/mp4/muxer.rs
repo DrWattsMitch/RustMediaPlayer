@@ -89,6 +89,7 @@ struct MuxTrack {
 	sample_rate: u32,
 	channels: u8,
 	extradata: Vec<u8>,
+	hdr: crate::core::HdrMetadata,
 	/// Audio priming / trailing padding to signal through an edit list,
 	/// in track ticks.
 	encoder_delay: Option<u64>,
@@ -886,6 +887,7 @@ fn write_stbl(out: &mut Vec<u8>, track: &MuxTrack, layout: Layout) -> Result<()>
 		avg_bitrate,
 		max_bitrate: avg_bitrate,
 		buffer_size: track.max_sample_size,
+		hdr: track.hdr,
 	};
 
 	write_box(out, b"stbl", |out| {
@@ -1047,6 +1049,7 @@ impl Muxer for Mp4Muxer {
 			sample_rate,
 			channels: p.channels.unwrap_or(0),
 			extradata: p.extradata.clone(),
+			hdr: p.hdr,
 			encoder_delay,
 			encoder_padding,
 			samples: Vec::new(),

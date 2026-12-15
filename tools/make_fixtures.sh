@@ -397,3 +397,28 @@ ff -i subtitles/pgs_720x576.sup -c:s dvbsub -f mpegts mpegts/dvb_subtitles.ts
 # Images: 60x36 testsrc2 saved by Pillow (JPEG variants, PNG palettes) and
 # ImageMagick (restart intervals, 16-bit Adam7); image/reference.txt holds
 # the checksums of FFmpeg's planes (JPEG) and Pillow's/FFmpeg's RGBA (PNG).
+
+# HDR static metadata (docs/HDR_METADATA.md). Bitstream SEI / metadata OBUs:
+mkdir -p hdr
+MD='G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)'
+ff -f lavfi -i testsrc2=s=64x64:r=25 -frames:v 6 -pix_fmt yuv420p10le -c:v libx265 -tag:v hvc1 \
+	-x265-params "keyint=3:min-keyint=3:bframes=0:hdr10=1:master-display=$MD:max-cll=1000,400:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error" \
+	hdr/hevc_hdr10.mp4
+ff -f lavfi -i testsrc2=s=64x64:r=25 -frames:v 6 -pix_fmt yuv420p10le -c:v libx264 \
+	-x264-params "keyint=3:min-keyint=3:bframes=0:mastering-display=$MD:cll=1000,400" hdr/h264_hdr10.mp4
+ff -f lavfi -i testsrc2=s=64x64:r=25 -frames:v 6 -pix_fmt yuv420p10le -c:v libsvtav1 \
+	-svtav1-params "keyint=3:mastering-display=G(0.265,0.690)B(0.150,0.060)R(0.680,0.320)WP(0.3127,0.3290)L(1000,0.005):content-light=1000,400:color-primaries=9:transfer-characteristics=16:matrix-coefficients=9" \
+	hdr/av1_hdr10.mp4
+ff -f lavfi -i testsrc2=s=64x64:r=25 -frames:v 4 -pix_fmt yuv420p10le -c:v libx265 -tag:v hvc1 \
+	-x265-params "keyint=2:min-keyint=2:bframes=0:max-cll=1000,400:log-level=error" hdr/hevc_cll_only.mp4
+# Container metadata written by FFmpeg: a VP9 stream (no metadata of its
+# own) tagged with the P3 display and 1000/400 light level by RMP's Matroska
+# muxer (`Parameters::hdr`), then remuxed by FFmpeg, whose muxers write
+# `mdcv`/`clli` and `MasteringMetadata` from the stream side data it read.
+ff -f lavfi -i testsrc2=s=64x64:r=25 -frames:v 4 -pix_fmt yuv420p10le -c:v libvpx-vp9 -profile:v 2 /tmp/vp9_plain.webm
+# RMP step: remux /tmp/vp9_plain.webm to /tmp/vp9_tagged.mkv with the video
+# stream's `parameters.hdr` set (see `muxers_write_what_demuxers_read`).
+if [ -f /tmp/vp9_tagged.mkv ]; then
+	ff -i /tmp/vp9_tagged.mkv -c copy hdr/vp9_ffmpeg_mdcv.mp4
+	ff -i hdr/vp9_ffmpeg_mdcv.mp4 -c copy hdr/vp9_ffmpeg_mastering.mkv
+fi

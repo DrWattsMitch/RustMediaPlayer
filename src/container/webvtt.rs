@@ -148,6 +148,7 @@ fn subtitle_stream() -> Stream {
 			pixel_format: None,
 			extradata: Vec::new(),
 			bits_per_sample: None,
+			hdr: crate::core::HdrMetadata::default(),
 		},
 		metadata: Metadata::default(),
 	}

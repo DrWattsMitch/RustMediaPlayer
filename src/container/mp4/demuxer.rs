@@ -258,6 +258,7 @@ fn build_stream(index: usize, kind: StreamKind, timescale: u32, info: CodecInfo)
 		pixel_format: None,
 		extradata: info.extradata,
 		bits_per_sample: info.bits_per_sample,
+		hdr: info.hdr,
 	};
 	Stream {
 		id: StreamId(index),

@@ -1554,6 +1554,7 @@ impl core::Decoder for Vp8Decoder {
 			pixel: video::Pixel { depth: 8, format: video::PixelFormat::YUV420 },
 			reorder: Vec::new(),
 			has_keyframe: false,
+			hdr: parameters.hdr,
 			codec_state: CodecState {
 				extradata: parameters.extradata.clone(),
 				pts: None,
@@ -1581,6 +1582,7 @@ impl core::Decoder for Vp8Decoder {
 			video.has_keyframe |= pic.key_frame;
 			frames.push(Frame::Video(pic.to_frame(packet.pts)));
 		}
+		video.attach_hdr(&mut frames);
 		Ok(DecodeOut { value: frames })
 	}
 
