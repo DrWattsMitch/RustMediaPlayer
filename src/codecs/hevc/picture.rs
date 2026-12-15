@@ -198,6 +198,8 @@ pub struct RefPic {
 	poisoned: AtomicBool,
 	/// Slice segments of this picture that failed to decode.
 	pub damaged: AtomicU64,
+	/// Some CTBs were never decoded (lost slice segments).
+	pub incomplete: AtomicBool,
 	/// The cropped output samples, prepared by the picture job when the
 	/// picture is to be output (so the copy runs on the frame thread).
 	pub output: std::sync::Mutex<Option<Vec<u8>>>,
@@ -237,8 +239,14 @@ impl RefPic {
 			done: OnceLock::new(),
 			poisoned: AtomicBool::new(false),
 			damaged: AtomicU64::new(0),
+			incomplete: AtomicBool::new(false),
 			output: std::sync::Mutex::new(None),
 		}
+	}
+
+	/// Damaged slice segments or missing CTBs (valid once it is done).
+	pub fn is_damaged(&self) -> bool {
+		self.damaged.load(Ordering::Acquire) > 0 || self.incomplete.load(Ordering::Acquire)
 	}
 
 	pub fn publishes(&self) -> bool {

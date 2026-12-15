@@ -12,6 +12,7 @@ use super::ps::{Layout, MAX_PPS, MAX_SPS, Pps, Sps};
 use super::slice::{self, SliceHeader, SliceType, is_idr, is_irap, nal};
 use super::wpp::{self, Workspaces};
 use crate::codecs::h264::nal::{split_annex_b, split_length_prefixed};
+use crate::codecs::resilience::{ErrorPolicy, ErrorStats, ReorderRecovery};
 use crate::codecs::sei::HdrSei;
 use crate::codecs::threading::WorkerPool;
 use crate::core::{HdrMetadata, Time};
@@ -32,11 +33,17 @@ pub struct OutputPicture {
 	pub keyframe: bool,
 	/// HDR metadata from SEI in effect for this picture (empty if none).
 	pub hdr: HdrMetadata,
+	/// The packet that started it, counted from 0 by the decoder.
+	pub seq: u64,
+	/// Some of its slice segments failed or were lost.
+	pub damaged: bool,
 }
 
 /// A picture bumped for output in packet `at`.
 struct PendingOutput {
 	at: u64,
+	/// The packet that started it.
+	seq: u64,
 	frame: FrameRef,
 	crop: [u32; 4],
 	pts: Option<Time>,
@@ -59,6 +66,8 @@ struct DpbEntry {
 	keyframe: bool,
 	crop: [u32; 4],
 	hdr: HdrMetadata,
+	/// The packet that started it.
+	seq: u64,
 }
 
 /// One slice segment of the current picture, kept until the picture is
@@ -87,6 +96,8 @@ struct Current {
 	st_after: Vec<Option<FrameRef>>,
 	lt_curr: Vec<Option<FrameRef>>,
 	error: bool,
+	/// The packet that started it.
+	seq: u64,
 }
 
 /// Persistent decoder state.
@@ -115,7 +126,8 @@ pub struct HevcDecoderState {
 	threads: usize,
 	/// Frame threads (none with one thread: pictures decode on the caller).
 	pool: Option<Arc<WorkerPool>>,
-	in_flight: VecDeque<FrameRef>,
+	/// Pictures whose job may still run, with their packet, in decode order.
+	in_flight: VecDeque<(u64, FrameRef)>,
 	/// Recycled buffers for pictures published while they decode.
 	live_pool: LivePool,
 	/// Threads per picture for the rows of WPP slice segments.
@@ -123,6 +135,11 @@ pub struct HevcDecoderState {
 	workspaces: Arc<Workspaces>,
 	pub damaged_slices: u64,
 	pub unsupported: Option<&'static str>,
+	/// Damaged packets found since the error policy last looked, with why.
+	damage: Vec<(u64, &'static str)>,
+	/// Error policy and concealment, used by [`super::HevcDecoder`]
+	/// ([`Self::decode_packet`] itself never fails).
+	recovery: ReorderRecovery,
 }
 
 impl std::fmt::Debug for HevcDecoderState {
@@ -143,6 +160,7 @@ impl Clone for HevcDecoderState {
 		};
 		s.set_threads(self.threads);
 		s.wpp_threads = self.wpp_threads;
+		s.recovery.set_policy(self.recovery.policy());
 		s
 	}
 }
@@ -173,6 +191,8 @@ impl Default for HevcDecoderState {
 			workspaces: Arc::new(Workspaces::default()),
 			damaged_slices: 0,
 			unsupported: None,
+			damage: Vec::new(),
+			recovery: ReorderRecovery::default(),
 		}
 	}
 }
@@ -233,6 +253,62 @@ impl HevcDecoderState {
 		s
 	}
 
+	/// What [`super::HevcDecoder`] does with damaged pictures.
+	pub fn with_error_policy(mut self, policy: ErrorPolicy) -> Self {
+		self.recovery.set_policy(policy);
+		self
+	}
+
+	pub fn error_policy(&self) -> ErrorPolicy {
+		self.recovery.policy()
+	}
+
+	/// Damaged packets and concealed pictures so far (under the error
+	/// policy, i.e. through [`super::HevcDecoder`]).
+	pub fn error_stats(&self) -> ErrorStats {
+		self.recovery.stats()
+	}
+
+	/// Applies the error policy to pictures from [`Self::decode_packet`]
+	/// or [`Self::drain`]: the damage found so far is reported first, then
+	/// each picture (with its frame) is kept or replaced by a corrupt copy
+	/// of the last good one until an IRAP picture (IDR, CRA, BLA).
+	pub(super) fn apply_policy(
+		&mut self,
+		pictures: Vec<(OutputPicture, crate::core::VideoFrame)>,
+	) -> crate::message::Result<Vec<crate::core::VideoFrame>> {
+		for (seq, reason) in std::mem::take(&mut self.damage) {
+			self.recovery.damaged(seq, crate::message::Message::Codec(reason), "hevc")?;
+		}
+		let mut out = Vec::with_capacity(pictures.len());
+		for (p, frame) in pictures {
+			if let Some(f) = self.recovery.picture(frame, p.seq, p.damaged, p.keyframe, "hevc")? {
+				out.push(f);
+			}
+		}
+		Ok(out)
+	}
+
+	/// Records that packet `seq` is damaged. Kept bounded for callers of
+	/// the state API, which never collect the records.
+	fn note_damage(&mut self, seq: u64, reason: &'static str) {
+		if self.damage.last().is_some_and(|&(s, _)| s == seq) {
+			return;
+		}
+		if self.damage.len() >= 4096 {
+			self.damage.drain(..2048);
+		}
+		self.damage.push((seq, reason));
+	}
+
+	/// Collects a finished picture's damage.
+	fn retired(&mut self, seq: u64, f: &RefPic) {
+		self.damaged_slices += f.damaged.load(Ordering::Acquire);
+		if f.is_damaged() {
+			self.note_damage(seq, "hevc: damaged slice segments");
+		}
+	}
+
 	fn set_threads(&mut self, threads: usize) {
 		self.threads = threads.clamp(1, crate::codecs::threading::MAX_THREADS);
 		self.pool = (self.threads > 1).then(|| WorkerPool::new(self.threads, "hevc"));
@@ -245,6 +321,11 @@ impl HevcDecoderState {
 			Some(n) if tiles_exactly(data, n) => split_length_prefixed(data, n),
 			_ => split_annex_b(data),
 		};
+		if nals.is_empty() && !data.is_empty() {
+			// Length prefixes that don't fit (a NAL unit cut off) and no start
+			// codes either: a lost picture.
+			self.note_damage(self.packets, "hevc: truncated packet");
+		}
 		for n in nals {
 			if let Err(e) = self.nal_unit(n, pts) {
 				if std::env::var_os("RMP_HEVC_DEBUG").is_some() {
@@ -254,6 +335,7 @@ impl HevcDecoderState {
 				if self.unsupported.is_none() && e.0.contains("unsupported") {
 					self.unsupported = Some(e.0);
 				}
+				self.note_damage(self.packets, e.0);
 			}
 		}
 		// Packets carry whole access units: finish the picture now.
@@ -276,6 +358,8 @@ impl HevcDecoderState {
 	}
 
 	pub fn reset(&mut self) {
+		self.damage.clear();
+		self.recovery.restart(self.packets);
 		self.cur = None;
 		self.dpb.clear();
 		self.out.clear();
@@ -299,8 +383,14 @@ impl HevcDecoderState {
 			if !all && p.at + delay >= self.packets {
 				break;
 			}
-			let PendingOutput { frame: f, crop, pts, keyframe, hdr, .. } =
+			let PendingOutput { frame: f, crop, pts, keyframe, hdr, seq, .. } =
 				self.pending_out.pop_front().expect("front");
+			// The damage of every picture decoded up to this one is known
+			// before it leaves (the error policy judges pictures shown before
+			// the damaged ones they predict from).
+			while self.in_flight.front().is_some_and(|(s, _)| *s <= seq) {
+				self.retire_one();
+			}
 			let frame = f.wait_done();
 			let ready = f.output.lock().unwrap_or_else(|e| e.into_inner()).take();
 			let mut picture = match ready {
@@ -308,18 +398,20 @@ impl HevcDecoderState {
 				None => crop_output(frame, crop, pts, keyframe),
 			};
 			picture.hdr = hdr;
+			picture.seq = seq;
+			picture.damaged = f.is_damaged();
 			self.out.push(picture);
 		}
 		// Count the damage of finished jobs.
-		while self.in_flight.front().is_some_and(|f| f.done().is_some()) {
+		while self.in_flight.front().is_some_and(|(_, f)| f.done().is_some()) {
 			self.retire_one();
 		}
 	}
 
 	fn retire_one(&mut self) {
-		if let Some(f) = self.in_flight.pop_front() {
+		if let Some((seq, f)) = self.in_flight.pop_front() {
 			f.wait_done();
-			self.damaged_slices += f.damaged.load(Ordering::Acquire);
+			self.retired(seq, &f);
 		}
 	}
 
@@ -528,7 +620,11 @@ impl HevcDecoderState {
 			e.short_ref = s && !l;
 			e.long_ref = l;
 		}
-		// Generate missing references (gray, intra) as FFmpeg does.
+		// Generate missing references (gray, intra) as FFmpeg does. A
+		// picture that predicts from one is damaged.
+		if !missing.is_empty() {
+			self.note_damage(self.packets, "hevc: missing reference pictures");
+		}
 		for (p, which) in missing {
 			let f = Some(missing_frame(&sps, p));
 			match which {
@@ -555,6 +651,7 @@ impl HevcDecoderState {
 			keyframe: is_irap(t),
 			crop: sps.crop,
 			hdr,
+			seq: self.packets,
 		});
 		let dpb_index = self.dpb.len() - 1;
 		// C.5.2.2 bumping before decoding the current picture.
@@ -596,6 +693,7 @@ impl HevcDecoderState {
 			st_after,
 			lt_curr,
 			error: false,
+			seq: self.packets,
 		}));
 		Ok(())
 	}
@@ -627,6 +725,7 @@ impl HevcDecoderState {
 		let Some(cur) = self.cur.take() else { return };
 		let sps = cur.sps.clone();
 		let handle = cur.handle.clone();
+		let seq = cur.seq;
 		let mut crop = None;
 		if let Some(e) = self.dpb.get_mut(cur.dpb_index) {
 			e.frame = Some(handle.clone());
@@ -656,12 +755,12 @@ impl HevcDecoderState {
 				while self.in_flight.len() >= self.threads {
 					self.retire_one();
 				}
-				self.in_flight.push_back(handle);
+				self.in_flight.push_back((seq, handle));
 				pool.submit(move || job.run());
 			}
 			None => {
 				job.run();
-				self.damaged_slices += handle.damaged.load(Ordering::Acquire);
+				self.retired(seq, &handle);
 			}
 		}
 		// Output now if allowed (C.5.2.3).
@@ -700,6 +799,7 @@ impl HevcDecoderState {
 			pts: e.pts,
 			keyframe: e.keyframe,
 			hdr: e.hdr,
+			seq: e.seq,
 		});
 		if !e.short_ref && !e.long_ref {
 			self.dpb.remove(k);
@@ -805,6 +905,9 @@ impl PictureJob {
 				}
 				self.out.damaged.fetch_add(1, Ordering::AcqRel);
 			}
+		}
+		if pic.ctb_addr.contains(&u32::MAX) {
+			self.out.incomplete.store(true, Ordering::Release);
 		}
 		pic.advance(true);
 		pic.out = None;
@@ -938,6 +1041,8 @@ fn output_picture(
 		pts,
 		keyframe,
 		hdr: HdrMetadata::default(),
+		seq: 0,
+		damaged: false,
 	}
 }
 

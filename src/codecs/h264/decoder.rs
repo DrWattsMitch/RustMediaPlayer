@@ -20,7 +20,9 @@ use super::nal::{self, AvcConfig, Nal, kind};
 use super::params::{self, MAX_PPS, MAX_SPS, Pps, Sps};
 use super::recon::{Pixel, Plane};
 use super::slice::{self, SliceHeader, SliceType};
-use crate::codecs::sei::HdrSei;
+use crate::codecs::bitstream::BitReader;
+use crate::codecs::resilience::{ErrorPolicy, ErrorStats, ReorderRecovery, default_error_policy};
+use crate::codecs::sei::{self, HdrSei};
 use crate::codecs::threading::{self, WorkerPool};
 use crate::core::{
 	self, CodecPrivate, CodecState, DecodeOut, Frame as OutFrame, FrameBuffer, HdrMetadata, Keyframe,
@@ -55,6 +57,10 @@ struct Current<T: Pixel> {
 	slices: Vec<SliceJob<T>>,
 	/// The second field of the pending first field.
 	second: bool,
+	/// The packet that started it.
+	seq: u64,
+	/// An IDR picture or a recovery point's recovered picture.
+	resync: bool,
 }
 
 /// A first field, stored in the DPB, whose decoding waits for its second
@@ -85,6 +91,17 @@ struct Common {
 	hdr_sei: HdrSei,
 	damaged_slices: u64,
 	unsupported: Option<&'static str>,
+	/// Packets passed to `decode_packet` so far (the next packet's number).
+	packets: u64,
+	/// Damaged packets found since the error policy last looked, with why:
+	/// slices that failed early, frame_num gaps, and finished pictures
+	/// with damaged slices or concealed macroblocks.
+	damage: Vec<(u64, &'static str)>,
+	/// recovery_frame_cnt of a recovery point SEI in this access unit.
+	sei_recovery: Option<u32>,
+	/// frame_num of the picture at which a recovery point says the output
+	/// is correct again (FFmpeg `H264Context.recovery_frame`).
+	recovery_frame: Option<u32>,
 	/// Frame threads (FFmpeg `-threads` with `thread_type=frame`); 1 decodes
 	/// every picture on the calling thread.
 	threads: usize,
@@ -99,7 +116,7 @@ struct Engine<T: Pixel> {
 	current: Option<Box<Current<T>>>,
 	/// Pictures handed to the pool and not yet known to be finished, in
 	/// decode order.
-	in_flight: VecDeque<Arc<PicData<T>>>,
+	in_flight: VecDeque<(u64, Arc<PicData<T>>)>,
 	pending: Option<Box<Pending<T>>>,
 	/// Pictures in output order, waiting for their decode to finish. With
 	/// `n` threads up to `n - 1` are held back (FFmpeg's frame-threading
@@ -138,6 +155,10 @@ pub struct H264DecoderState {
 	pub damaged_slices: u64,
 	/// Slices or parameter sets that use unsupported features.
 	pub unsupported: Option<&'static str>,
+	/// Error policy and concealment, used by [`H264Decoder`]
+	/// ([`Self::decode_packet`] itself conceals damaged macroblocks and
+	/// never returns damage as an error).
+	recovery: ReorderRecovery,
 }
 
 impl Default for H264DecoderState {
@@ -155,12 +176,17 @@ impl Default for H264DecoderState {
 				hdr_sei: HdrSei::default(),
 				damaged_slices: 0,
 				unsupported: None,
+				packets: 0,
+				damage: Vec::new(),
+				sei_recovery: None,
+				recovery_frame: None,
 				threads: 1,
 				pool: None,
 			},
 			engine: Engines::Narrow(Engine::default()),
 			damaged_slices: 0,
 			unsupported: None,
+			recovery: ReorderRecovery::default(),
 		}
 	}
 }
@@ -185,6 +211,13 @@ pub struct DecodedPicture {
 	pub keyframe: bool,
 	/// HDR metadata from SEI in effect for this picture (empty if none).
 	pub hdr: HdrMetadata,
+	/// The packet that started it, counted from 0 by the decoder.
+	pub seq: u64,
+	/// Some of its slices failed or macroblocks were concealed.
+	pub damaged: bool,
+	/// Decoding can restart here (IDR, or a recovery point's recovered
+	/// picture).
+	pub resync: bool,
 }
 
 impl DecodedPicture {
@@ -265,6 +298,45 @@ impl H264DecoderState {
 		self.unsupported = self.common.unsupported;
 	}
 
+	/// What [`H264Decoder`] does with damaged pictures.
+	pub fn with_error_policy(mut self, policy: ErrorPolicy) -> Self {
+		self.recovery.set_policy(policy);
+		self
+	}
+
+	pub fn error_policy(&self) -> ErrorPolicy {
+		self.recovery.policy()
+	}
+
+	/// Damaged packets and concealed pictures so far (under the error
+	/// policy, i.e. through [`H264Decoder`]).
+	pub fn error_stats(&self) -> ErrorStats {
+		self.recovery.stats()
+	}
+
+	/// Applies the error policy to pictures from [`Self::decode_packet`]
+	/// or [`Self::flush`]: the damage found so far is reported first, then
+	/// each picture is kept or replaced by a corrupt copy of the last good
+	/// one until a resync point.
+	fn apply_policy(
+		&mut self,
+		video: &mut VideoState,
+		pictures: Vec<DecodedPicture>,
+	) -> Result<Vec<OutFrame>> {
+		for (seq, reason) in std::mem::take(&mut self.common.damage) {
+			self.recovery.damaged(seq, Message::Codec(reason), "h264")?;
+		}
+		let mut out = Vec::with_capacity(pictures.len());
+		for p in pictures {
+			let (seq, damaged, resync) = (p.seq, p.damaged, p.resync);
+			let frame = to_frame(video, p);
+			if let Some(f) = self.recovery.picture(frame, seq, damaged, resync, "h264")? {
+				out.push(OutFrame::Video(f));
+			}
+		}
+		Ok(out)
+	}
+
 	/// Number of frame threads.
 	pub fn threads(&self) -> usize {
 		self.common.threads
@@ -291,6 +363,10 @@ impl H264DecoderState {
 		c.prev_ref_frame_num = 0;
 		c.prev_had_mmco5 = false;
 		c.hdr_sei.reset();
+		c.damage.clear();
+		c.sei_recovery = None;
+		c.recovery_frame = None;
+		self.recovery.restart(c.packets);
 		self.sync();
 	}
 
@@ -300,32 +376,52 @@ impl H264DecoderState {
 		// With an avcC record the stream is length-prefixed; a prefix such as
 		// 00 00 01 xx must not be mistaken for a start code. Annex B is the
 		// fallback only when the length framing does not fit at all.
-		let nals = match self.common.nal_length_size {
+		let (nals, framed) = match self.common.nal_length_size {
 			Some(n) => {
 				let v = nal::split_length_prefixed(data, n);
-				if v.is_empty() && nal::is_annex_b(data) { nal::split_annex_b(data) } else { v }
+				if v.is_empty() && nal::is_annex_b(data) {
+					(nal::split_annex_b(data), true)
+				} else {
+					(v, nal::length_prefixed_fits(data, n))
+				}
 			}
-			None => nal::split_annex_b(data),
+			None => (nal::split_annex_b(data), true),
 		};
+		if !framed || (nals.is_empty() && !data.is_empty()) {
+			// A NAL unit cut off, or nothing recognisable: a lost picture.
+			self.common.note_damage(self.common.packets, "h264: truncated packet");
+		}
 		let mut decoded_slice = false;
 		let mut out = Vec::new();
+		self.common.sei_recovery = None;
 		for raw in nals {
 			let Some(nal) = Nal::parse(raw) else { continue };
 			match nal.kind {
 				kind::SPS | kind::PPS => {
 					self.common.handle_param_set(raw);
 				}
-				kind::SEI => self.common.hdr_sei.parse(&nal.rbsp),
-				kind::SLICE | kind::IDR => {
-					if self.handle_slice(nal, pts, &mut out).is_ok() {
-						decoded_slice = true;
-					}
+				kind::SEI => {
+					self.common.hdr_sei.parse(&nal.rbsp);
+					sei::for_each_message(&nal.rbsp, |kind, payload| {
+						if kind == sei::RECOVERY_POINT {
+							let mut bs = BitReader::new(payload);
+							let cnt = bs.ue();
+							if !bs.overrun() {
+								self.common.sei_recovery = Some(cnt);
+							}
+						}
+					});
 				}
+				kind::SLICE | kind::IDR => match self.handle_slice(nal, pts, &mut out) {
+					Ok(()) => decoded_slice = true,
+					Err(reason) => self.common.note_damage(self.common.packets, reason),
+				},
 				kind::AUD | kind::END_SEQUENCE => self.finish_picture(),
 				_ => {}
 			}
 		}
 		self.finish_picture();
+		self.common.packets += 1;
 		let c = &mut self.common;
 		let has_output = !out.is_empty()
 			|| match &self.engine {
@@ -377,11 +473,12 @@ impl H264DecoderState {
 		nal: Nal,
 		pts: Option<Time>,
 		out: &mut Vec<DecodedPicture>,
-	) -> std::result::Result<(), ()> {
+	) -> std::result::Result<(), &'static str> {
+		const NO_PARAMS: &str = "h264: slice without its parameter sets";
 		let c = &mut self.common;
-		let pps_id = slice::peek_pps_id(&nal.rbsp).ok_or(())?;
-		let pps = c.pps.get(pps_id).cloned().flatten().ok_or(())?;
-		let sps = c.sps.get(pps.sps_id).cloned().flatten().ok_or(())?;
+		let pps_id = slice::peek_pps_id(&nal.rbsp).ok_or("h264: truncated slice header")?;
+		let pps = c.pps.get(pps_id).cloned().flatten().ok_or(NO_PARAMS)?;
+		let sps = c.sps.get(pps.sps_id).cloned().flatten().ok_or(NO_PARAMS)?;
 		// A sequence of the other sample width: drain the current engine,
 		// then switch.
 		let wide = sps.bit_depth > 8;
@@ -402,6 +499,26 @@ impl H264DecoderState {
 }
 
 impl Common {
+	/// Records that packet `seq` is damaged. Kept bounded for callers of
+	/// the state API, which never collect the records.
+	fn note_damage(&mut self, seq: u64, reason: &'static str) {
+		if self.damage.last().is_some_and(|&(s, _)| s == seq) {
+			return;
+		}
+		if self.damage.len() >= 4096 {
+			self.damage.drain(..2048);
+		}
+		self.damage.push((seq, reason));
+	}
+
+	/// Collects a finished picture's damage.
+	fn retired<T: Pixel>(&mut self, seq: u64, data: &PicData<T>) {
+		self.damaged_slices += u64::from(data.damaged.load(Ordering::Acquire));
+		if data.is_damaged() {
+			self.note_damage(seq, "h264: damaged slices");
+		}
+	}
+
 	fn handle_param_set(&mut self, data: &[u8]) -> Option<()> {
 		let nal = Nal::parse(data)?;
 		match nal.kind {
@@ -448,7 +565,7 @@ impl<T: Pixel> Engine<T> {
 
 	/// Moves the DPB's output into the delay queue and returns the pictures
 	/// that may leave it (all of them when `all`).
-	fn take_output(&mut self, c: &Common, all: bool) -> Vec<DecodedPicture> {
+	fn take_output(&mut self, c: &mut Common, all: bool) -> Vec<DecodedPicture> {
 		match c.active_sps.clone() {
 			Some(sps) => {
 				for p in self.dpb.output.drain(..).filter(|p| !p.non_existing) {
@@ -466,6 +583,15 @@ impl<T: Pixel> Engine<T> {
 				out.push(crop(&p, &sps));
 			}
 		}
+		// The damage of every picture decoded up to the last one returned is
+		// known before it leaves (the error policy needs it to judge
+		// pictures shown before the damaged ones they predict from). They
+		// are done, or nearly: the returned pictures waited for them.
+		if let Some(last) = out.iter().map(|p| p.seq).max() {
+			while self.in_flight.front().is_some_and(|(seq, _)| *seq <= last) {
+				self.retire_one(c);
+			}
+		}
 		out
 	}
 
@@ -473,19 +599,20 @@ impl<T: Pixel> Engine<T> {
 	/// for every picture in flight.
 	fn retire(&mut self, c: &mut Common, wait: bool) {
 		while let Some(front) = self.in_flight.front() {
-			if !wait && !front.is_done() {
+			if !wait && !front.1.is_done() {
 				break;
 			}
-			front.wait_done();
-			c.damaged_slices += u64::from(front.damaged.load(Ordering::Acquire));
-			self.in_flight.pop_front();
+			front.1.wait_done();
+			if let Some((seq, data)) = self.in_flight.pop_front() {
+				c.retired(seq, &data);
+			}
 		}
 	}
 
 	fn retire_one(&mut self, c: &mut Common) {
-		if let Some(front) = self.in_flight.pop_front() {
-			front.wait_done();
-			c.damaged_slices += u64::from(front.damaged.load(Ordering::Acquire));
+		if let Some((seq, data)) = self.in_flight.pop_front() {
+			data.wait_done();
+			c.retired(seq, &data);
 		}
 	}
 
@@ -496,12 +623,16 @@ impl<T: Pixel> Engine<T> {
 		pps: Arc<Pps>,
 		sps: Arc<Sps>,
 		pts: Option<Time>,
-	) -> std::result::Result<(), ()> {
+	) -> std::result::Result<(), &'static str> {
 		let h = match slice::parse(&nal.rbsp, nal.kind, nal.ref_idc, &sps, &pps) {
 			Ok(h) => h,
 			Err(e) => {
-				c.unsupported = Some(e.0);
-				return Err(());
+				// Only a feature RMP lacks is "unsupported"; a damaged header
+				// is damage (it used to stick here and fail later packets).
+				if e.0.contains("not supported") {
+					c.unsupported = Some(e.0);
+				}
+				return Err(e.0);
 			}
 		};
 		if h.redundant_pic_cnt > 0 {
@@ -525,7 +656,7 @@ impl<T: Pixel> Engine<T> {
 			self.start_picture(c, &sps, &h, pts);
 		}
 		let Some(mut cur) = self.current.take() else {
-			return Err(());
+			return Err("h264: slice without a picture");
 		};
 		if h.slice_type != SliceType::I {
 			cur.all_intra = false;
@@ -539,7 +670,7 @@ impl<T: Pixel> Engine<T> {
 		let ok = lists.is_some();
 		cur.slices.push(SliceJob { pps, header: h, lists, rbsp: nal.rbsp });
 		self.current = Some(cur);
-		if ok { Ok(()) } else { Err(()) }
+		if ok { Ok(()) } else { Err("h264: missing reference pictures") }
 	}
 
 	fn start_picture(&mut self, c: &mut Common, sps: &Arc<Sps>, h: &SliceHeader, pts: Option<Time>) {
@@ -579,12 +710,29 @@ impl<T: Pixel> Engine<T> {
 		} else if !second {
 			let max = sps.max_frame_num();
 			if h.frame_num != c.prev_ref_frame_num && h.frame_num != (c.prev_ref_frame_num + 1) % max {
+				if !sps.gaps_in_frame_num_allowed {
+					// Reference pictures were lost (8.2.5.2 only allows gaps
+					// when the SPS says so).
+					c.note_damage(c.packets, "h264: frame_num gap (lost reference pictures)");
+				}
 				let prev = c.prev_ref_frame_num;
 				self.dpb.fill_frame_num_gap(sps, prev, h.frame_num, &mut c.next_id);
 				c.prev_ref_frame_num = (h.frame_num + max - 1) % max;
 				c.poc.set_prev_frame_num(c.prev_ref_frame_num);
 			}
 		}
+		// Resync points: IDR pictures, and the picture a recovery point SEI
+		// names (its own frame_num plus recovery_frame_cnt), as FFmpeg.
+		let resync = !second && {
+			if let Some(cnt) = c.sei_recovery.take() {
+				c.recovery_frame = Some((h.frame_num + cnt % sps.max_frame_num()) % sps.max_frame_num());
+			}
+			let resync = h.idr || (h.nal_ref_idc != 0 && c.recovery_frame == Some(h.frame_num));
+			if resync {
+				c.recovery_frame = None;
+			}
+			resync
+		};
 		let fields = c.poc.compute(sps, h, c.prev_had_mmco5);
 		let poc = fields.0.min(fields.1);
 		// SEI metadata lasts for the coded video sequence (D.2.29, D.2.31).
@@ -600,6 +748,8 @@ impl<T: Pixel> Engine<T> {
 			all_intra: true,
 			slices: Vec::new(),
 			second,
+			seq: c.packets,
+			resync,
 		}));
 	}
 
@@ -614,6 +764,7 @@ impl<T: Pixel> Engine<T> {
 	/// Runs a picture job (on a worker, or here with one thread).
 	fn submit(&mut self, c: &mut Common, job: PictureJob<T>) {
 		let data = job.data.clone();
+		let seq = job.seq;
 		match c.pool.clone() {
 			Some(pool) => {
 				// At most `threads` pictures in flight (FFmpeg keeps one per
@@ -621,12 +772,12 @@ impl<T: Pixel> Engine<T> {
 				while self.in_flight.len() >= c.threads {
 					self.retire_one(c);
 				}
-				self.in_flight.push_back(data);
+				self.in_flight.push_back((seq, data));
 				pool.submit(move || job.run());
 			}
 			None => {
 				job.run();
-				c.damaged_slices += u64::from(data.damaged.load(Ordering::Acquire));
+				c.retired(seq, &data);
 			}
 		}
 	}
@@ -638,7 +789,8 @@ impl<T: Pixel> Engine<T> {
 		let Some(cur) = self.current.take() else {
 			return;
 		};
-		let Current { sps, header, poc, poc_fields, pts, hdr, all_intra, slices, second } = *cur;
+		let Current { sps, header, poc, poc_fields, pts, hdr, all_intra, slices, second, seq, resync } =
+			*cur;
 		let parity = header.parity();
 		let part =
 			Part { parity, poc, field_poc: [poc_fields.0, poc_fields.1], mbaff: header.mbaff, slices };
@@ -675,6 +827,8 @@ impl<T: Pixel> Engine<T> {
 					hdr,
 					non_existing: false,
 					field_coded: header.field_pic,
+					seq,
+					resync,
 				})
 			}
 		};
@@ -707,6 +861,7 @@ impl<T: Pixel> Engine<T> {
 					conceal_ref,
 					publish: publish_rows(c, &header),
 					pools: self.pools.clone(),
+					seq,
 				};
 				match parity {
 					Some(p) => {
@@ -756,6 +911,8 @@ struct PictureJob<T: Pixel> {
 	/// threads may be predicting from it).
 	publish: bool,
 	pools: DecodePools<T>,
+	/// The packet that started the picture.
+	seq: u64,
 }
 
 /// Poisons the picture if its job unwinds, so that its readers fail
@@ -831,7 +988,7 @@ impl<T: Pixel> RowProgress<T> {
 
 impl<T: Pixel> PictureJob<T> {
 	fn run(self) {
-		let PictureJob { sps, parts, data, id, conceal_ref, publish, pools } = self;
+		let PictureJob { sps, parts, data, id, conceal_ref, publish, pools, .. } = self;
 		let mut guard = PoisonGuard(Some(data.clone()));
 		let (mb_w, mb_h) = (sps.mb_width as usize, sps.mb_height as usize);
 		let mut frame = Frame::pooled(&pools, mb_w, mb_h, sps.bit_depth, sps.chroma_format_idc == 2);
@@ -845,6 +1002,7 @@ impl<T: Pixel> PictureJob<T> {
 			publish,
 		};
 		let mut damaged = 0u32;
+		let mut concealed = false;
 		let mut slice_num = 0u32;
 		let fields = parts.iter().any(|p| p.parity.is_some());
 		for part in &parts {
@@ -893,7 +1051,7 @@ impl<T: Pixel> PictureJob<T> {
 			if let Some(p) = part.parity {
 				// The field is complete before the second field of the pair
 				// (which may predict from it) starts.
-				conceal_field(&mut frame, p, conceal_ref.as_deref());
+				concealed |= conceal_field(&mut frame, p, conceal_ref.as_deref());
 				deblock_field(&mut frame, p);
 			}
 		}
@@ -902,7 +1060,7 @@ impl<T: Pixel> PictureJob<T> {
 			let present: Vec<usize> = parts.iter().filter_map(|p| p.parity).collect();
 			for p in 0..2 {
 				if !present.contains(&p) {
-					conceal_field(&mut frame, p, conceal_ref.as_deref());
+					concealed |= conceal_field(&mut frame, p, conceal_ref.as_deref());
 				}
 			}
 			let mut motion = rows.motion;
@@ -911,7 +1069,7 @@ impl<T: Pixel> PictureJob<T> {
 			}
 			motion
 		} else {
-			conceal(&mut frame, conceal_ref.as_deref());
+			concealed |= conceal(&mut frame, conceal_ref.as_deref());
 			rows.deblock_to(&mut frame, mb_h);
 			// Concealed macroblocks count as intra for later direct prediction.
 			let mut motion = rows.motion;
@@ -923,21 +1081,26 @@ impl<T: Pixel> PictureJob<T> {
 			motion
 		};
 		data.damaged.store(damaged, Ordering::Release);
+		data.concealed.store(concealed, Ordering::Release);
 		data.finish(PicPlanes { y: frame.y, cb: frame.cb, cr: frame.cr, motion });
 		guard.0 = None;
 	}
 }
 
 /// Fills the macroblocks of field `parity` that no slice decoded with the
-/// same field of `reference` (or mid-grey).
-fn conceal_field<T: Pixel>(frame: &mut Frame<T>, parity: usize, reference: Option<&Picture<T>>) {
+/// same field of `reference` (or mid-grey). Returns whether there were any.
+fn conceal_field<T: Pixel>(
+	frame: &mut Frame<T>,
+	parity: usize,
+	reference: Option<&Picture<T>>,
+) -> bool {
 	let w = frame.mb_w;
 	let rows = frame.mb_h / 2;
 	let missing = (0..rows).any(|r| {
 		frame.mbs[(2 * r + parity) * w..(2 * r + parity + 1) * w].iter().any(|m| m.slice == 0)
 	});
 	if !missing {
-		return;
+		return false;
 	}
 	let reference = reference.map(|r| r.data.wait_done());
 	let grey = T::of(1 << (frame.bit_depth - 1));
@@ -964,14 +1127,16 @@ fn conceal_field<T: Pixel>(frame: &mut Frame<T>, parity: usize, reference: Optio
 			copy(&mut frame.cr, reference.map(|r| &r.cr), 8, ch);
 		}
 	}
+	true
 }
 
 /// Fills macroblocks that no slice decoded with the co-located area of
-/// the most recent reference picture (or mid-grey).
-fn conceal<T: Pixel>(frame: &mut Frame<T>, reference: Option<&Picture<T>>) {
+/// the most recent reference picture (or mid-grey). Returns whether there
+/// were any.
+fn conceal<T: Pixel>(frame: &mut Frame<T>, reference: Option<&Picture<T>>) -> bool {
 	let missing = frame.mbs.iter().any(|m| m.slice == 0);
 	if !missing {
-		return;
+		return false;
 	}
 	let reference = reference.map(|r| r.data.wait_done());
 	let w = frame.mb_w;
@@ -997,6 +1162,7 @@ fn conceal<T: Pixel>(frame: &mut Frame<T>, reference: Option<&Picture<T>>) {
 		copy(&mut frame.cb, reference.map(|r| &r.cb), 8, ch);
 		copy(&mut frame.cr, reference.map(|r| &r.cr), 8, ch);
 	}
+	true
 }
 
 /// One plane of a finished 8-bit picture.
@@ -1074,6 +1240,9 @@ fn crop<T: Pixel>(pic: &Picture<T>, sps: &Sps) -> DecodedPicture {
 		pts: pic.pts,
 		keyframe: pic.keyframe,
 		hdr: pic.hdr,
+		seq: pic.seq,
+		damaged: pic.data.is_damaged(),
+		resync: pic.resync,
 	}
 }
 
@@ -1085,37 +1254,46 @@ fn narrow_data<T: Pixel>(d: &Arc<PicData<T>>) -> Option<Arc<PicData<u8>>> {
 
 /// [`core::Decoder`] implementation: one access unit per packet in,
 /// zero or more [`VideoFrame`]s (planar 4:2:0 or 4:2:2, 8 to 14 bits,
-/// display order) out.
-#[derive(Debug, Clone, Default)]
-pub struct H264Decoder;
+/// display order) out. Damaged pictures are handled by the error policy
+/// ([`crate::codecs::resilience`]): concealed until the next IDR or
+/// recovery point by default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct H264Decoder {
+	/// `None`: [`default_error_policy`] when the state is created.
+	policy: Option<ErrorPolicy>,
+}
 
 impl H264Decoder {
 	pub fn new() -> Self {
-		Self
+		Self::default()
+	}
+
+	pub fn with_error_policy(policy: ErrorPolicy) -> Self {
+		Self { policy: Some(policy) }
+	}
+
+	fn new_state(&self, extradata: &[u8]) -> H264DecoderState {
+		H264DecoderState::with_threads(extradata, threading::default_threads())
+			.with_error_policy(self.policy.unwrap_or_else(default_error_policy))
 	}
 }
 
-fn to_frames(video: &mut VideoState, pics: Vec<DecodedPicture>) -> Vec<OutFrame> {
-	pics
-		.into_iter()
-		.map(|p| {
-			video.width = p.width;
-			video.height = p.height;
-			video.pixel = p.pixel();
-			if p.keyframe {
-				video.has_keyframe = true;
-			}
-			let stream = video.hdr;
-			let mut frame = p.into_frame();
-			frame.hdr = frame.hdr.or(stream);
-			OutFrame::Video(frame)
-		})
-		.collect()
+fn to_frame(video: &mut VideoState, p: DecodedPicture) -> VideoFrame {
+	video.width = p.width;
+	video.height = p.height;
+	video.pixel = p.pixel();
+	if p.keyframe {
+		video.has_keyframe = true;
+	}
+	let stream = video.hdr;
+	let mut frame = p.into_frame();
+	frame.hdr = frame.hdr.or(stream);
+	frame
 }
 
 impl core::Decoder for H264Decoder {
 	fn create_state(&self, parameters: &Parameters) -> State {
-		let dec = H264DecoderState::with_threads(&parameters.extradata, threading::default_threads());
+		let dec = self.new_state(&parameters.extradata);
 		State::Video(VideoState {
 			width: parameters.width.unwrap_or(0),
 			height: parameters.height.unwrap_or(0),
@@ -1139,16 +1317,17 @@ impl core::Decoder for H264Decoder {
 				return Err(Message::Codec("h264 decoder requires a video state"));
 			};
 			if !matches!(video.private, CodecPrivate::H264(_)) {
-				video.private = CodecPrivate::H264(Box::new(H264DecoderState::with_threads(
-					&video.codec_state.extradata,
-					threading::default_threads(),
-				)));
+				video.private = CodecPrivate::H264(Box::new(self.new_state(&video.codec_state.extradata)));
 			}
-			let CodecPrivate::H264(dec) = &mut video.private else {
+			let mut private = std::mem::replace(&mut video.private, CodecPrivate::None);
+			let CodecPrivate::H264(dec) = &mut private else {
 				return Err(Message::Codec("h264 decoder state missing"));
 			};
-			let pics = dec.decode_packet(&packet.data, packet.pts)?;
-			to_frames(video, pics)
+			// Unsupported features stay an error under every policy.
+			let result =
+				dec.decode_packet(&packet.data, packet.pts).and_then(|pics| dec.apply_policy(video, pics));
+			video.private = private;
+			result?
 		};
 		Ok(DecodeOut { value: frames })
 	}
@@ -1156,11 +1335,16 @@ impl core::Decoder for H264Decoder {
 	fn flush(&self, state: &mut State) -> Result<DecodeOut> {
 		let frames = match state {
 			State::Video(video) => {
-				let pics = match &mut video.private {
-					CodecPrivate::H264(dec) => dec.flush(),
-					_ => Vec::new(),
+				let mut private = std::mem::replace(&mut video.private, CodecPrivate::None);
+				let frames = match &mut private {
+					CodecPrivate::H264(dec) => {
+						let pics = dec.flush();
+						dec.apply_policy(video, pics)
+					}
+					_ => Ok(Vec::new()),
 				};
-				to_frames(video, pics)
+				video.private = private;
+				frames?
 			}
 			State::Audio(_) | State::Subtitle(_) => Vec::new(),
 		};

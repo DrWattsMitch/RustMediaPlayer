@@ -9,8 +9,15 @@
 //! every complete sample. Reading then returns samples from all tracks
 //! interleaved by decode time, seeking to each sample's offset in `mdat`.
 //! This follows FFmpeg's `mov.c` (`mov_read_header` + `mov_read_packet`).
+//!
+//! A damaged `moov` doesn't fail the file while one track can still be
+//! read ([`MoovDamage`]): a `moov` cut short by the end of the file is read
+//! as far as it goes, damaged boxes are skipped ([`super::boxes::walk`]), a
+//! track that can't be parsed is dropped, sample tables that end early keep
+//! the samples they describe, and a missing `mvhd` leaves the duration to
+//! the tracks.
 
-use super::boxes::{BoxIter, find, find_path, full_box};
+use super::boxes::{find, find_path, full_box, walk};
 use super::codec::{self, CodecInfo};
 use super::fragment::{self, FragmentedTrack, TrackDefaults};
 use super::metadata;
@@ -44,6 +51,51 @@ struct Edit {
 	segment: u64,
 }
 
+/// What was wrong with the `moov` of an opened file ([`Mp4Demuxer::damage`]).
+/// All zero / `false` for an intact file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoovDamage {
+	/// `moov` runs past the end of the file; it was read up to there.
+	pub truncated: bool,
+	/// Damaged stretches skipped while walking `moov`'s direct children.
+	pub skipped_boxes: usize,
+	/// `trak` boxes that could not be parsed and were dropped.
+	pub dropped_tracks: usize,
+	/// Tracks kept with fewer samples than their tables announce, because a
+	/// table (`stsz`, `stco`, `stsc`, `stts`, `ctts`, `stss`) ends early.
+	pub cut_tracks: usize,
+	/// `mvhd` is missing or unreadable: the duration comes from the tracks.
+	pub bad_mvhd: bool,
+}
+
+impl MoovDamage {
+	pub fn is_empty(&self) -> bool {
+		*self == Self::default()
+	}
+}
+
+impl std::fmt::Display for MoovDamage {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let mut parts = Vec::new();
+		if self.truncated {
+			parts.push("truncated".to_string());
+		}
+		if self.skipped_boxes > 0 {
+			parts.push(format!("{} damaged box(es) skipped", self.skipped_boxes));
+		}
+		if self.dropped_tracks > 0 {
+			parts.push(format!("{} track(s) dropped", self.dropped_tracks));
+		}
+		if self.cut_tracks > 0 {
+			parts.push(format!("{} track(s) with short sample tables", self.cut_tracks));
+		}
+		if self.bad_mvhd {
+			parts.push("no usable mvhd".to_string());
+		}
+		write!(f, "{}", parts.join(", "))
+	}
+}
+
 struct Track {
 	timescale: u32,
 	samples: Vec<Sample>,
@@ -60,10 +112,30 @@ pub struct Mp4Demuxer {
 	streams: StreamSet,
 	tracks: Vec<Track>,
 	duration: Time,
+	damage: MoovDamage,
 }
 
-/// Locates and loads the `moov` box, scanning top-level boxes.
-fn load_moov(reader: &mut BufferedReader) -> Result<Vec<u8>> {
+/// Reads up to `len` bytes, fewer at the end of the input.
+fn read_up_to(reader: &mut BufferedReader, len: u64) -> Result<Vec<u8>> {
+	const CHUNK: usize = 1 << 20;
+	let mut out = Vec::new();
+	while (out.len() as u64) < len {
+		let want = CHUNK.min((len - out.len() as u64) as usize);
+		let window = reader.fill(want)?;
+		if window.is_empty() {
+			break;
+		}
+		let n = want.min(window.len());
+		out.extend_from_slice(&window[..n]);
+		reader.consume(n);
+	}
+	Ok(out)
+}
+
+/// Locates and loads the `moov` box, scanning top-level boxes. Returns the
+/// body and whether it was cut short by the end of the file (FFmpeg reads
+/// such a `moov` as far as it goes, too).
+fn load_moov(reader: &mut BufferedReader) -> Result<(Vec<u8>, bool)> {
 	let file_size = reader.size();
 	loop {
 		let position = reader.position();
@@ -87,12 +159,18 @@ fn load_moov(reader: &mut BufferedReader) -> Result<Vec<u8>> {
 		}
 		match &kind {
 			b"moov" => {
-				let body = size - header;
+				let mut body = size - header;
+				let available = file_size.map(|total| total.saturating_sub(position + header));
+				if let Some(available) = available.filter(|&a| a < body) {
+					body = available;
+				}
 				if body > MAX_MOOV_SIZE {
 					return Err(Message::Container("mp4 moov box too large"));
 				}
 				reader.skip(header)?;
-				return reader.read_vec(body as usize);
+				let data = read_up_to(reader, body)?;
+				let truncated = (data.len() as u64) < size - header;
+				return Ok((data, truncated));
 			}
 			_ => {
 				let next = position.checked_add(size).ok_or(Message::Container("invalid mp4 box size"))?;
@@ -274,23 +352,38 @@ impl Mp4Demuxer {
 	pub fn new(io: Box<dyn Io>) -> Result<Self> {
 		let mut reader = BufferedReader::new(io);
 		let file_size = reader.size();
-		let moov = load_moov(&mut reader)?;
+		let (moov, truncated) = load_moov(&mut reader)?;
+		let mut damage = MoovDamage { truncated, ..MoovDamage::default() };
 
-		let mvhd = find(&moov, b"mvhd").ok_or(Message::Container("mp4 mvhd box not found"))?;
-		let (movie_timescale, movie_duration) = parse_mvhd(mvhd)?;
+		// FFmpeg keeps going without mvhd (movie timescale unknown); the
+		// duration then comes from the tracks.
+		let (movie_timescale, movie_duration) = match find(&moov, b"mvhd").map(parse_mvhd) {
+			Some(Ok(v)) => v,
+			_ => {
+				damage.bad_mvhd = true;
+				(0, 0)
+			}
+		};
 
 		let mvex = find(&moov, b"mvex");
 		let mut parsed = Vec::new();
-		for (kind, trak) in BoxIter::new(&moov).map_while(|r| r.ok()) {
+		let mut boxes = walk(&moov);
+		for (kind, trak) in boxes.by_ref() {
 			if &kind != b"trak" {
 				continue;
 			}
-			// A malformed track is skipped rather than failing the file,
+			// A malformed track is dropped rather than failing the file,
 			// so the remaining tracks stay playable.
-			if let Ok(Some(track)) = Self::parse_track(trak, movie_timescale, file_size, mvex.is_some()) {
-				parsed.push(track);
+			match Self::parse_track(trak, movie_timescale, file_size, mvex.is_some()) {
+				Ok(Some((track, cut))) => {
+					damage.cut_tracks += usize::from(cut);
+					parsed.push(track);
+				}
+				Ok(None) => {}
+				Err(_) => damage.dropped_tracks += 1,
 			}
 		}
+		damage.skipped_boxes = boxes.damaged();
 		if let Some(mvex) = mvex {
 			Self::read_fragments(&mut reader, mvex, file_size, &mut parsed);
 		}
@@ -308,6 +401,9 @@ impl Mp4Demuxer {
 		}
 		if tracks.is_empty() {
 			return Err(Message::Container("mp4 file has no playable tracks"));
+		}
+		if !damage.is_empty() {
+			eprintln!("mp4: damaged moov ({damage}); playing the {} readable track(s)", tracks.len());
 		}
 		// Fragmented files leave mvhd's duration at 0; mehd or the
 		// fragments themselves give it.
@@ -329,18 +425,27 @@ impl Mp4Demuxer {
 				.unwrap_or(Time::zero(TimeBase::new(1, 1000)))
 		};
 
-		Ok(Self { reader, metadata, streams, tracks, duration })
+		Ok(Self { reader, metadata, streams, tracks, duration, damage })
 	}
 
-	/// Parses one `trak` → (track id, stream, track). A fragmented file's
-	/// tracks may have no samples yet.
+	/// What was wrong with the file's `moov`; empty for an intact file.
+	pub fn damage(&self) -> MoovDamage {
+		self.damage
+	}
+
+	/// Parses one `trak` → ((track id, stream, track), whether a sample
+	/// table ended early). A fragmented file's tracks may have no samples
+	/// yet.
+	#[allow(clippy::type_complexity)]
 	fn parse_track(
 		trak: &[u8],
 		movie_timescale: u32,
 		file_size: Option<u64>,
 		fragmented: bool,
-	) -> Result<Option<(u32, Stream, Track)>> {
-		let track_id = find(trak, b"tkhd").map_or(Ok(0), parse_tkhd_id)?;
+	) -> Result<Option<((u32, Stream, Track), bool)>> {
+		// The id only matters to match fragments; a damaged tkhd keeps the
+		// track (FFmpeg doesn't need tkhd either).
+		let track_id = find(trak, b"tkhd").and_then(|t| parse_tkhd_id(t).ok()).unwrap_or(0);
 		let Some(mdia) = find(trak, b"mdia") else { return Ok(None) };
 		let mdhd = find(mdia, b"mdhd").ok_or(Message::Container("mp4 mdhd box not found"))?;
 		let (timescale, media_duration, language) = parse_mdhd(mdhd)?;
@@ -354,9 +459,9 @@ impl Mp4Demuxer {
 			Some(stsd) => codec::parse_stsd(stsd, kind)?,
 			None => return Ok(None),
 		};
-		let samples = match sample_table::build_index(stbl, file_size) {
+		let (samples, cut) = match sample_table::build_index(stbl, file_size) {
 			// Fragmented files often omit or empty the sample tables.
-			Err(_) if fragmented => Vec::new(),
+			Err(_) if fragmented => (Vec::new(), false),
 			other => other?,
 		};
 		if samples.is_empty() && !fragmented {
@@ -387,7 +492,8 @@ impl Mp4Demuxer {
 		};
 
 		let has_sync_table = find(stbl, b"stss").is_some();
-		Ok(Some((track_id, stream, Track { timescale, samples, next: 0, pts_shift, has_sync_table })))
+		let track = Track { timescale, samples, next: 0, pts_shift, has_sync_table };
+		Ok(Some(((track_id, stream, track), cut)))
 	}
 
 	/// Scans the top-level boxes after `moov` for `moof`s and appends their

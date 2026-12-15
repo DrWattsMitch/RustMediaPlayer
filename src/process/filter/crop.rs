@@ -202,7 +202,10 @@ impl VideoFilter for Crop {
 					.ok_or(Message::Other("crop: window outside the picture"))?;
 			planes.push(plane);
 		}
-		out.push(VideoFrame::from_planes(planes, w, h, frame.pixel.clone(), frame.keyframe, frame.pts));
+		out.push(
+			VideoFrame::from_planes(planes, w, h, frame.pixel.clone(), frame.keyframe, frame.pts)
+				.with_corrupt(frame.corrupt),
+		);
 		Ok(())
 	}
 }

@@ -10,6 +10,9 @@
 use crate::core::{ContentLight, HdrMetadata, MasteringDisplay};
 
 /// `mastering_display_colour_volume`.
+/// Recovery point (H.264 D.1.8 / H.265 D.2.8): random access at a picture
+/// that isn't IDR; `recovery_frame_cnt` (ue) comes first.
+pub const RECOVERY_POINT: u32 = 6;
 pub const MASTERING_DISPLAY_COLOUR_VOLUME: u32 = 137;
 /// `content_light_level_info`.
 pub const CONTENT_LIGHT_LEVEL_INFO: u32 = 144;

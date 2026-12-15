@@ -542,14 +542,15 @@ impl VideoConverter {
 				}
 			}
 		}
-		Ok(VideoFrame::from_packed(
+		let out = VideoFrame::from_packed(
 			buffer.freeze(),
 			self.output.width,
 			self.output.height,
 			self.output.pixel.clone(),
 			frame.keyframe,
 			frame.pts,
-		))
+		);
+		Ok(out.with_corrupt(frame.corrupt))
 	}
 }
 

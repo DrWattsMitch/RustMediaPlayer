@@ -106,6 +106,8 @@ struct Picture {
 	/// plane.
 	data: Vec<u8>,
 	pts: Option<Time>,
+	/// The overlay frame was concealed by its decoder.
+	corrupt: bool,
 }
 
 pub struct Overlay {
@@ -273,6 +275,7 @@ impl Overlay {
 			height: frame.height as usize,
 			data: converted.into_packed(),
 			pts: frame.pts,
+			corrupt: frame.corrupt,
 		});
 		Ok(())
 	}
@@ -438,14 +441,16 @@ impl Overlay {
 				}
 			}
 		}
-		Ok(VideoFrame::from_packed(
+		// Concealed pixels from either input end up in the picture.
+		let out = VideoFrame::from_packed(
 			buffer.freeze(),
 			frame.width,
 			frame.height,
 			frame.pixel.clone(),
 			frame.keyframe,
 			frame.pts,
-		))
+		);
+		Ok(out.with_corrupt(frame.corrupt || pic.corrupt))
 	}
 }
 

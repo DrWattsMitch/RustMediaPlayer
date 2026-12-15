@@ -84,3 +84,115 @@ fn seek_starts_video_on_keyframe() {
 
 	assert!(demuxer.seek(f64::INFINITY).is_err());
 }
+
+/// A packet as (stream, pts ticks, bytes).
+type Summary = (usize, u64, Vec<u8>);
+/// One stream's packets as (pts ticks, bytes).
+type Track = Vec<(u64, Vec<u8>)>;
+
+/// Packets of `data`, all streams.
+fn packets(data: Vec<u8>) -> (Mp4Demuxer, Vec<Summary>) {
+	let mut demuxer = Mp4Demuxer::new(memory(data)).unwrap();
+	let packets = read_all(&mut demuxer)
+		.into_iter()
+		.map(|p| (p.stream_id.0, p.pts.unwrap().ticks(), p.data))
+		.collect();
+	(demuxer, packets)
+}
+
+fn of_stream(packets: &[Summary], stream: usize) -> Track {
+	packets.iter().filter(|p| p.0 == stream).map(|p| (p.1, p.2.clone())).collect()
+}
+
+/// Offsets in `h264_bframes_aac.mp4` (moov at the end): moov 10094, mvhd
+/// 10102, video trak 10210 (mdhd 10354), audio trak 11176 (stco 11935).
+mod damaged_moov {
+	use super::*;
+	const FILE: &str = "mp4/h264_bframes_aac.mp4";
+	const MVHD: usize = 10102;
+	const VIDEO_TRAK: usize = 10210;
+	const VIDEO_MDHD: usize = 10354;
+	const AUDIO_STCO: usize = 11935;
+
+	fn clean() -> (Track, Track) {
+		let (demuxer, all) = packets(fixture(FILE));
+		assert!(demuxer.damage().is_empty());
+		(of_stream(&all, 0), of_stream(&all, 1))
+	}
+
+	fn patch(at: usize, bytes: &[u8]) -> Vec<u8> {
+		let mut data = fixture(FILE);
+		data[at..at + bytes.len()].copy_from_slice(bytes);
+		data
+	}
+
+	#[test]
+	fn oversized_trak_keeps_both_tracks() {
+		let (video, audio) = clean();
+		let (demuxer, all) = packets(patch(VIDEO_TRAK, &0x7FFF_0000u32.to_be_bytes()));
+		assert_eq!(demuxer.streams().iter().count(), 2);
+		assert_eq!(of_stream(&all, 0), video);
+		assert_eq!(of_stream(&all, 1), audio);
+	}
+
+	#[test]
+	fn undersized_trak_is_skipped_and_the_next_one_kept() {
+		let (_, audio) = clean();
+		let (demuxer, all) = packets(patch(VIDEO_TRAK, &3u32.to_be_bytes()));
+		assert_eq!(demuxer.streams().iter().count(), 1);
+		assert_eq!(demuxer.streams().get(StreamId(0)).unwrap().kind, StreamKind::Audio);
+		assert_eq!(of_stream(&all, 0), audio);
+		assert!(demuxer.damage().skipped_boxes >= 1);
+	}
+
+	#[test]
+	fn broken_track_is_dropped() {
+		let (_, audio) = clean();
+		// mdhd timescale (after size, type, version/flags, two times) = 0.
+		let (demuxer, all) = packets(patch(VIDEO_MDHD + 20, &[0; 4]));
+		assert_eq!(demuxer.damage().dropped_tracks, 1);
+		assert_eq!(of_stream(&all, 0), audio);
+	}
+
+	#[test]
+	fn damaged_mvhd_leaves_the_duration_to_the_tracks() {
+		let (video, audio) = clean();
+		let (demuxer, all) = packets(patch(MVHD + 4, &[0, 1, 2, 3]));
+		assert!(demuxer.damage().bad_mvhd);
+		assert_eq!(demuxer.damage().skipped_boxes, 1);
+		assert!((demuxer.duration().as_seconds() - 1.0).abs() < 0.05);
+		assert_eq!(of_stream(&all, 0), video);
+		assert_eq!(of_stream(&all, 1), audio);
+	}
+
+	#[test]
+	fn truncated_moov_keeps_what_it_describes() {
+		let (video, audio) = clean();
+		// Cut in the middle of the audio track's chunk offsets.
+		let mut data = fixture(FILE);
+		data.truncate(AUDIO_STCO + 16 + 4 * 6);
+		let (demuxer, all) = packets(data);
+		let damage = demuxer.damage();
+		assert!(damage.truncated);
+		assert_eq!(damage.cut_tracks, 1);
+		assert_eq!(of_stream(&all, 0), video);
+		let got = of_stream(&all, 1);
+		assert!(!got.is_empty() && got.len() < audio.len());
+		assert_eq!(got[..], audio[..got.len()]);
+
+		// Cut before the audio track's sample sizes: it can't be indexed.
+		let mut data = fixture(FILE);
+		data.truncate(11700);
+		let (demuxer, all) = packets(data);
+		assert_eq!(demuxer.streams().iter().count(), 1);
+		assert_eq!(demuxer.damage().dropped_tracks, 1);
+		assert_eq!(of_stream(&all, 0), video);
+	}
+
+	#[test]
+	fn nothing_readable_is_still_an_error() {
+		let mut data = fixture(FILE);
+		data.truncate(10300);
+		assert!(Mp4Demuxer::new(memory(data)).is_err());
+	}
+}

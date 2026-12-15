@@ -10,9 +10,14 @@
 //! stss       which samples are sync samples (keyframes); absent = all
 //! ```
 //!
-//! Every count read from the file is validated against the size of the box
+//! Every count read from the file is checked against the size of the box
 //! that holds it (and against the file size where that bounds it), so a
 //! corrupt or hostile file cannot make the index allocate unbounded memory.
+//! A count larger than its box (a table cut short by a truncated or damaged
+//! `moov`) is clamped to the entries that are there: the index keeps the
+//! samples the tables do describe, and [`build_index`] says it was cut.
+
+use std::cell::Cell;
 
 use super::boxes::{find, full_box};
 use crate::io::ByteCursor;
@@ -38,16 +43,22 @@ pub struct Sample {
 
 const TRUNCATED: Message = Message::Container("truncated mp4 sample table");
 
-/// Reads a full box with an entry count followed by fixed-size entries,
-/// checking the count against the payload size.
-fn entries(body: &[u8], entry_size: usize) -> Result<(u8, ByteCursor<'_>, usize)> {
+/// Reads a full box with an entry count followed by fixed-size entries.
+/// A count the payload can't hold is clamped to the entries present and
+/// `cut` is set.
+fn entries<'a>(
+	body: &'a [u8],
+	entry_size: usize,
+	cut: &Cell<bool>,
+) -> Result<(u8, ByteCursor<'a>, usize)> {
 	let (version, _, payload) = full_box(body)?;
 	let mut c = ByteCursor::new(payload);
 	let count = c.read_u32()? as usize;
-	if count.checked_mul(entry_size).is_none_or(|bytes| bytes > c.remaining()) {
-		return Err(TRUNCATED);
+	let fits = c.remaining() / entry_size;
+	if count > fits {
+		cut.set(true);
 	}
-	Ok((version, c, count))
+	Ok((version, c, count.min(fits)))
 }
 
 /// Sizes from `stsz` (constant or per-sample) or `stz2` (compact).
@@ -78,7 +89,7 @@ impl Sizes<'_> {
 	}
 }
 
-fn parse_sizes(stbl: &[u8], file_size: Option<u64>) -> Result<Sizes<'_>> {
+fn parse_sizes<'a>(stbl: &'a [u8], file_size: Option<u64>, cut: &Cell<bool>) -> Result<Sizes<'a>> {
 	if let Some(stsz) = find(stbl, b"stsz") {
 		let (_, _, payload) = full_box(stsz)?;
 		let mut c = ByteCursor::new(payload);
@@ -93,10 +104,11 @@ fn parse_sizes(stbl: &[u8], file_size: Option<u64>) -> Result<Sizes<'_>> {
 			}
 			return Ok(Sizes::Constant(sample_size, count));
 		}
-		if count.checked_mul(4).is_none_or(|bytes| bytes > c.remaining()) {
-			return Err(TRUNCATED);
+		let fits = c.remaining() / 4;
+		if count > fits {
+			cut.set(true);
 		}
-		return Ok(Sizes::Table { data: c.rest(), field_bits: 32, count });
+		return Ok(Sizes::Table { data: c.rest(), field_bits: 32, count: count.min(fits) });
 	}
 	if let Some(stz2) = find(stbl, b"stz2") {
 		let (_, _, payload) = full_box(stz2)?;
@@ -107,30 +119,31 @@ fn parse_sizes(stbl: &[u8], file_size: Option<u64>) -> Result<Sizes<'_>> {
 			return Err(Message::Container("invalid mp4 stz2 field size"));
 		}
 		let count = c.read_u32()? as usize;
-		if count.saturating_mul(usize::from(field_bits)).div_ceil(8) > c.remaining() {
-			return Err(TRUNCATED);
+		let fits = c.remaining().saturating_mul(8) / usize::from(field_bits);
+		if count > fits {
+			cut.set(true);
 		}
-		return Ok(Sizes::Table { data: c.rest(), field_bits, count });
+		return Ok(Sizes::Table { data: c.rest(), field_bits, count: count.min(fits) });
 	}
 	Err(Message::Container("mp4 track has no sample size table"))
 }
 
-fn parse_chunk_offsets(stbl: &[u8]) -> Result<Vec<u64>> {
+fn parse_chunk_offsets(stbl: &[u8], cut: &Cell<bool>) -> Result<Vec<u64>> {
 	if let Some(stco) = find(stbl, b"stco") {
-		let (_, mut c, count) = entries(stco, 4)?;
+		let (_, mut c, count) = entries(stco, 4, cut)?;
 		return (0..count).map(|_| c.read_u32().map(u64::from)).collect();
 	}
 	if let Some(co64) = find(stbl, b"co64") {
-		let (_, mut c, count) = entries(co64, 8)?;
+		let (_, mut c, count) = entries(co64, 8, cut)?;
 		return (0..count).map(|_| c.read_u64()).collect();
 	}
 	Err(Message::Container("mp4 track has no chunk offset table"))
 }
 
 /// Run-length table: (repeat count, value).
-fn run_table(body: Option<&[u8]>) -> Result<Vec<(u32, i64)>> {
+fn run_table(body: Option<&[u8]>, cut: &Cell<bool>) -> Result<Vec<(u32, i64)>> {
 	let Some(body) = body else { return Ok(Vec::new()) };
-	let (version, mut c, count) = entries(body, 8)?;
+	let (version, mut c, count) = entries(body, 8, cut)?;
 	(0..count)
 		.map(|_| {
 			let n = c.read_u32()?;
@@ -143,18 +156,20 @@ fn run_table(body: Option<&[u8]>) -> Result<Vec<(u32, i64)>> {
 		.collect()
 }
 
-/// Builds the per-sample index for one track.
-pub fn build_index(stbl: &[u8], file_size: Option<u64>) -> Result<Vec<Sample>> {
-	let sizes = parse_sizes(stbl, file_size)?;
+/// Builds the per-sample index for one track. The flag is `true` when a
+/// table ended before the count it announces (see the module docs).
+pub fn build_index(stbl: &[u8], file_size: Option<u64>) -> Result<(Vec<Sample>, bool)> {
+	let cut = Cell::new(false);
+	let sizes = parse_sizes(stbl, file_size, &cut)?;
 	let total = sizes.count();
 	if total > MAX_SAMPLES {
 		return Err(Message::Container("mp4 track has too many samples"));
 	}
-	let chunk_offsets = parse_chunk_offsets(stbl)?;
+	let chunk_offsets = parse_chunk_offsets(stbl, &cut)?;
 
 	let stsc: Vec<(u32, u32)> = match find(stbl, b"stsc") {
 		Some(body) => {
-			let (_, mut c, count) = entries(body, 12)?;
+			let (_, mut c, count) = entries(body, 12, &cut)?;
 			(0..count)
 				.map(|_| {
 					let first_chunk = c.read_u32()?;
@@ -194,7 +209,7 @@ pub fn build_index(stbl: &[u8], file_size: Option<u64>) -> Result<Vec<Sample>> {
 	}
 
 	// 2. Decode timestamps.
-	let stts = run_table(find(stbl, b"stts"))?;
+	let stts = run_table(find(stbl, b"stts"), &cut)?;
 	let mut dts = 0u64;
 	let mut last_delta = 0u64;
 	let mut deltas = stts.iter().flat_map(|&(n, d)| std::iter::repeat_n(d.max(0) as u64, n as usize));
@@ -207,7 +222,7 @@ pub fn build_index(stbl: &[u8], file_size: Option<u64>) -> Result<Vec<Sample>> {
 	}
 
 	// 3. Composition offsets.
-	let ctts = run_table(find(stbl, b"ctts"))?;
+	let ctts = run_table(find(stbl, b"ctts"), &cut)?;
 	let mut offsets = ctts.iter().flat_map(|&(n, o)| std::iter::repeat_n(o, n as usize));
 	for sample in samples.iter_mut() {
 		let Some(offset) = offsets.next() else { break };
@@ -216,7 +231,7 @@ pub fn build_index(stbl: &[u8], file_size: Option<u64>) -> Result<Vec<Sample>> {
 
 	// 4. Sync samples.
 	if let Some(stss) = find(stbl, b"stss") {
-		let (_, mut c, count) = entries(stss, 4)?;
+		let (_, mut c, count) = entries(stss, 4, &cut)?;
 		samples.iter_mut().for_each(|s| s.keyframe = false);
 		for _ in 0..count {
 			let number = c.read_u32()? as usize;
@@ -226,5 +241,5 @@ pub fn build_index(stbl: &[u8], file_size: Option<u64>) -> Result<Vec<Sample>> {
 		}
 	}
 
-	Ok(samples)
+	Ok((samples, cut.get()))
 }

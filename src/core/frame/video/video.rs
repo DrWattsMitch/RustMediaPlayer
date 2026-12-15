@@ -214,6 +214,14 @@ impl VideoFrame {
 		}
 	}
 
+	/// The frame with [`Self::corrupt`] set to `corrupt` (builder form).
+	/// Filters that build a new picture from others pass on the flag of
+	/// their inputs with it, as FFmpeg's `av_frame_copy_props` does.
+	pub fn with_corrupt(mut self, corrupt: bool) -> Self {
+		self.corrupt = corrupt;
+		self
+	}
+
 	/// The frame with `hdr` attached (builder form).
 	pub fn with_hdr(mut self, hdr: HdrMetadata) -> Self {
 		self.hdr = hdr;

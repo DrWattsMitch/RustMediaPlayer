@@ -100,6 +100,17 @@ pub fn split_length_prefixed(data: &[u8], length_size: usize) -> Vec<&[u8]> {
 	out
 }
 
+/// Whether `data` is exactly a run of `length_size`-byte length-prefixed
+/// NAL units (none cut off at the end).
+pub fn length_prefixed_fits(data: &[u8], length_size: usize) -> bool {
+	let mut at = 0usize;
+	while at + length_size <= data.len() {
+		let len = data[at..at + length_size].iter().fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
+		at = at.saturating_add(length_size).saturating_add(len);
+	}
+	at == data.len()
+}
+
 /// Splits an Annex B byte stream on `00 00 01` start codes.
 pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
 	let mut starts = Vec::new();

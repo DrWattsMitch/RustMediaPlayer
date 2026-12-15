@@ -48,6 +48,7 @@ mod wpp;
 
 pub use decoder::{HevcDecoderState, OutputPicture};
 
+use crate::codecs::resilience::{ErrorPolicy, default_error_policy};
 use crate::codecs::threading;
 use crate::core::{
 	self, CodecPrivate, CodecState, DecodeOut, Frame, Keyframe, Packet, Parameters, State,
@@ -58,19 +59,40 @@ use crate::message::{Message, Result};
 /// [`core::Decoder`] for `hevc`: one access unit per packet (`hvcC`
 /// length-prefixed or Annex B), pictures out in display order as planar
 /// YUV 4:2:0, 4:2:2, 4:4:4 or gray, 8-bit or 16-bit little-endian samples.
-#[derive(Debug, Clone, Default)]
-pub struct HevcDecoder;
+/// Damaged pictures are handled by the error policy
+/// ([`crate::codecs::resilience`]): concealed until the next IRAP picture
+/// (IDR, CRA, BLA) by default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HevcDecoder {
+	/// `None`: [`default_error_policy`] when the state is created.
+	policy: Option<ErrorPolicy>,
+}
 
 impl HevcDecoder {
 	pub fn new() -> Self {
-		Self
+		Self::default()
+	}
+
+	pub fn with_error_policy(policy: ErrorPolicy) -> Self {
+		Self { policy: Some(policy) }
+	}
+
+	fn new_state(&self, extradata: &[u8]) -> HevcDecoderState {
+		HevcDecoderState::with_threads(extradata, threading::default_threads())
+			.with_error_policy(self.policy.unwrap_or_else(default_error_policy))
 	}
 }
 
-fn to_frames(video: &mut VideoState, pictures: Vec<OutputPicture>) -> Vec<Frame> {
-	pictures
+/// The pictures as frames (updating the stream's shape), each kept with
+/// its picture for the error policy, which then decides what is output.
+fn to_frames(
+	video: &mut VideoState,
+	dec: &mut HevcDecoderState,
+	pictures: Vec<OutputPicture>,
+) -> Result<Vec<Frame>> {
+	let frames = pictures
 		.into_iter()
-		.map(|p| {
+		.map(|mut p| {
 			let format = match p.chroma_format {
 				0 => video::PixelFormat::Gray,
 				2 => video::PixelFormat::YUV422,
@@ -83,12 +105,13 @@ fn to_frames(video: &mut VideoState, pictures: Vec<OutputPicture>) -> Vec<Frame>
 			video.pixel = pixel.clone();
 			video.has_keyframe |= p.keyframe;
 			let key = if p.keyframe { Keyframe::Key } else { Keyframe::NonKey };
-			Frame::Video(
-				VideoFrame::from_packed(p.data, p.width, p.height, pixel, key, p.pts)
-					.with_hdr(p.hdr.or(video.hdr)),
-			)
+			let data = std::mem::take(&mut p.data);
+			let frame = VideoFrame::from_packed(data, p.width, p.height, pixel, key, p.pts)
+				.with_hdr(p.hdr.or(video.hdr));
+			(p, frame)
 		})
-		.collect()
+		.collect();
+	Ok(dec.apply_policy(frames)?.into_iter().map(Frame::Video).collect())
 }
 
 impl core::Decoder for HevcDecoder {
@@ -106,10 +129,7 @@ impl core::Decoder for HevcDecoder {
 				dts: None,
 				last_pts: None,
 			},
-			private: CodecPrivate::Hevc(Box::new(HevcDecoderState::with_threads(
-				&parameters.extradata,
-				threading::default_threads(),
-			))),
+			private: CodecPrivate::Hevc(Box::new(self.new_state(&parameters.extradata))),
 		})
 	}
 
@@ -118,24 +138,28 @@ impl core::Decoder for HevcDecoder {
 			return Err(Message::Codec("hevc decoder requires a video state"));
 		};
 		if !matches!(video.private, CodecPrivate::Hevc(_)) {
-			video.private = CodecPrivate::Hevc(Box::new(HevcDecoderState::with_threads(
-				&video.codec_state.extradata,
-				threading::default_threads(),
-			)));
+			video.private = CodecPrivate::Hevc(Box::new(self.new_state(&video.codec_state.extradata)));
 		}
-		let CodecPrivate::Hevc(dec) = &mut video.private else {
+		let mut private = std::mem::replace(&mut video.private, CodecPrivate::None);
+		let CodecPrivate::Hevc(dec) = &mut private else {
 			return Err(Message::Codec("hevc decoder state missing"));
 		};
 		let pictures = dec.decode_packet(&packet.data, packet.pts);
-		Ok(DecodeOut { value: to_frames(video, pictures) })
+		let frames = to_frames(video, dec, pictures);
+		video.private = private;
+		Ok(DecodeOut { value: frames? })
 	}
 
 	fn flush(&self, state: &mut State) -> Result<DecodeOut> {
 		let State::Video(video) = state else { return Ok(DecodeOut { value: Vec::new() }) };
-		let CodecPrivate::Hevc(dec) = &mut video.private else {
+		let mut private = std::mem::replace(&mut video.private, CodecPrivate::None);
+		let CodecPrivate::Hevc(dec) = &mut private else {
+			video.private = private;
 			return Ok(DecodeOut { value: Vec::new() });
 		};
 		let pictures = dec.drain();
-		Ok(DecodeOut { value: to_frames(video, pictures) })
+		let frames = to_frames(video, dec, pictures);
+		video.private = private;
+		Ok(DecodeOut { value: frames? })
 	}
 }

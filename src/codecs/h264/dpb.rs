@@ -45,6 +45,11 @@ pub struct Picture<T: Pixel = u8> {
 	/// Coded as field pictures (its macroblock motion is stored per field,
 	/// interleaved by macroblock row).
 	pub field_coded: bool,
+	/// The packet (access unit) that started it, counted from 0.
+	pub seq: u64,
+	/// Decoding can restart here: an IDR picture, or the picture at which
+	/// a recovery point SEI says the output is correct again.
+	pub resync: bool,
 }
 
 /// Borrowed view of a picture being decoded, for [`PicData::publish`].
@@ -92,6 +97,9 @@ pub struct PicData<T = u8> {
 	done: OnceLock<PicPlanes<T>>,
 	/// Slices of this picture that failed to decode.
 	pub damaged: AtomicU32,
+	/// Some of its macroblocks were never decoded and were concealed
+	/// (lost slices, a missing field).
+	pub concealed: AtomicBool,
 	/// Set if the decoding thread died: readers then fail loudly instead of
 	/// waiting forever.
 	poisoned: AtomicBool,
@@ -120,8 +128,14 @@ impl<T: Pixel> PicData<T> {
 			live: RwLock::new(live),
 			done: OnceLock::new(),
 			damaged: AtomicU32::new(0),
+			concealed: AtomicBool::new(false),
 			poisoned: AtomicBool::new(false),
 		}
+	}
+
+	/// Damaged slices or concealed macroblocks (valid once it is done).
+	pub fn is_damaged(&self) -> bool {
+		self.damaged.load(Ordering::Acquire) > 0 || self.concealed.load(Ordering::Acquire)
 	}
 
 	pub fn is_done(&self) -> bool {
@@ -748,6 +762,7 @@ impl<T: Pixel> Dpb<T> {
 			*next_id = next_picture_id(*next_id);
 			pic.id = *next_id;
 			pic.non_existing = true;
+			pic.resync = false;
 			self.entries.push(Entry {
 				pic: Arc::new(pic),
 				marking: [Marking::Short; 2],
@@ -1138,6 +1153,8 @@ mod tests {
 			hdr: Default::default(),
 			non_existing: false,
 			field_coded: true,
+			seq: 0,
+			resync: false,
 		})
 	}
 

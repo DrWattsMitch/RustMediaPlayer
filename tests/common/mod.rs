@@ -76,3 +76,43 @@ pub fn decode_all(demuxer: &mut dyn Demuxer) -> Vec<u8> {
 	}
 	out
 }
+
+/// Checks the output of a reordering decoder (H.264, HEVC) under
+/// `ErrorPolicy::Conceal` after packet `bad` (decoding order) was damaged.
+///
+/// `order` is, for each picture of the clean decode in display order, the
+/// packet that started it and whether it is a resync point; `clean` is the
+/// clean decode. The expectation is written from the policy's definition,
+/// independently of its implementation: a picture is shown as decoded if
+/// it came from a packet before `bad`, or if it is shown at or after the
+/// first resync point that comes from a packet after `bad`. Every other
+/// picture is a corrupt copy of the last picture shown as decoded, with
+/// its own pts (and nothing before the first one). Returns how many were
+/// concealed.
+pub fn check_reorder_concealment(
+	what: &str,
+	order: &[(u64, bool)],
+	clean: &[rmp::core::VideoFrame],
+	out: &[rmp::core::VideoFrame],
+	bad: u64,
+) -> usize {
+	assert_eq!(order.len(), clean.len(), "{what}");
+	let resync = order.iter().position(|&(seq, r)| r && seq > bad).unwrap_or(order.len());
+	let mut want = Vec::new();
+	let mut last: Option<&rmp::core::VideoFrame> = None;
+	for (i, (&(seq, _), frame)) in order.iter().zip(clean).enumerate() {
+		if seq < bad || i >= resync {
+			want.push((frame, false, frame.pts));
+			last = Some(frame);
+		} else if let Some(last) = last {
+			want.push((last, true, frame.pts));
+		}
+	}
+	assert_eq!(out.len(), want.len(), "{what}: frame count");
+	for (i, (got, &(want, corrupt, pts))) in out.iter().zip(&want).enumerate() {
+		assert_eq!(got.corrupt, corrupt, "{what}: frame {i} corrupt flag");
+		assert!(got.data() == want.data(), "{what}: frame {i} content");
+		assert_eq!(got.pts, pts, "{what}: frame {i} pts");
+	}
+	want.iter().filter(|w| w.1).count()
+}

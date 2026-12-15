@@ -148,14 +148,17 @@ impl Yadif {
 			}
 			at += g.size();
 		}
-		Ok(VideoFrame::from_packed(
+		// Missing lines are interpolated from all three pictures.
+		let corrupt = prev.frame.corrupt || f.corrupt || next.frame.corrupt;
+		let out = VideoFrame::from_packed(
 			buffer.freeze(),
 			f.width,
 			f.height,
 			f.pixel.clone(),
 			f.keyframe,
 			f.pts,
-		))
+		);
+		Ok(out.with_corrupt(corrupt))
 	}
 
 	/// Outputs field `second` of the current frame.

@@ -200,12 +200,44 @@ fn hevc_444_odd_size_matches_the_encoder() {
 	check_format("x265_444_odd", &decode(&mut d), (131, 71), 8, PixelFormat::YUV444);
 }
 
+/// Every picture as [`HevcDecoderState`] outputs it, below the error
+/// policy (which would hide the damaged ones).
+fn decode_unfiltered(demuxer: &mut dyn Demuxer) -> Vec<VideoFrame> {
+	use rmp::codecs::hevc::HevcDecoderState;
+	let stream = demuxer.streams().by_kind(StreamKind::Video)[0].clone();
+	let mut dec = HevcDecoderState::new(&stream.parameters.extradata);
+	let mut pictures = Vec::new();
+	while let Some(packet) = demuxer.read().unwrap() {
+		if packet.stream_id == stream.id {
+			pictures.extend(dec.decode_packet(&packet.data, packet.pts));
+		}
+	}
+	pictures.extend(dec.drain());
+	pictures
+		.into_iter()
+		.map(|p| {
+			let format = match p.chroma_format {
+				0 => PixelFormat::Gray,
+				2 => PixelFormat::YUV422,
+				3 => PixelFormat::YUV444,
+				_ => PixelFormat::YUV420,
+			};
+			let pixel = rmp::core::video::Pixel { depth: p.bit_depth as u8, format };
+			VideoFrame::from_packed(p.data, p.width, p.height, pixel, Keyframe::Key, p.pts)
+		})
+		.collect()
+}
+
 /// Range extension coding tools, from `tools/hevc_rext_streams.py`
 /// (headers that enable them, random CABAC slice data): cross-component
 /// prediction, implicit and explicit RDPCM, transform skip up to 16x16
 /// with rotation and its own contexts, persistent Rice adaptation, CU
 /// chroma QP offsets, SAO offset scaling, intra smoothing disabled,
 /// lossless. References: FFmpeg.
+///
+/// Random slice data never ends with end_of_slice_segment_flag, so every
+/// picture is damaged: they are decoded below the error policy (which
+/// hides them, see `error_policy`).
 #[test]
 fn hevc_range_extension_tools_are_bit_exact() {
 	for (name, depth, format) in [
@@ -216,7 +248,7 @@ fn hevc_range_extension_tools_are_bit_exact() {
 		("rext_400_8", 8, PixelFormat::Gray),
 	] {
 		let mut d = Mp4Demuxer::new(memory(fixture(&format!("hevc/{name}.mp4")))).unwrap();
-		check_format(name, &decode(&mut d), (64, 64), depth, format);
+		check_format(name, &decode_unfiltered(&mut d), (64, 64), depth, format);
 	}
 }
 
@@ -351,7 +383,10 @@ const ALL_FIXTURES: [&str; 13] = [
 fn hevc_output_is_identical_for_every_thread_count() {
 	for name in ALL_FIXTURES {
 		let one = decode_threads(name, 1, None);
-		assert!(!one.is_empty());
+		// The synthetic range extension streams are all damage (see
+		// `hevc_range_extension_tools_are_bit_exact`): the error policy
+		// hides every picture, at every thread count.
+		assert!(!one.is_empty() || name.contains("/rext_"), "{name}");
 		for threads in [2, 3, 8] {
 			let many = decode_threads(name, threads, None);
 			assert_eq!(many.len(), one.len(), "{name}: frame count at {threads} threads");
@@ -425,5 +460,176 @@ fn hevc_wpp_row_threads_match_one_thread() {
 				assert!(one == many, "{name} seed {seed}: differs with {f} frame / {r} row threads");
 			}
 		}
+	}
+}
+
+/// Open GOPs (x265 `keyint=8:open-gop=1:bframes=3`, 128x96, 24 frames):
+/// an IDR, then CRA pictures whose RASL pictures reference the previous
+/// GOP. Reference: FFmpeg.
+#[test]
+fn hevc_open_gop_is_bit_exact() {
+	let mut d = Mp4Demuxer::new(memory(fixture("hevc/hevc_open_gop.mp4"))).unwrap();
+	let frames = decode(&mut d);
+	check("hevc_open_gop", &frames, (128, 96), 8);
+	assert!(frames.iter().all(|f| !f.corrupt));
+	// The fixture has what the error policy tests need: a CRA after the
+	// first picture with leading pictures shown before it.
+	let order = error_policy::order("hevc/hevc_open_gop.mp4");
+	let cra = order.iter().position(|&(seq, irap)| irap && seq > 0).unwrap();
+	assert!(order[..cra].iter().any(|&(seq, _)| seq > order[cra].0));
+}
+
+mod error_policy {
+	use super::*;
+	use rmp::codecs::hevc::{HevcDecoder, HevcDecoderState};
+	use rmp::codecs::resilience::ErrorPolicy;
+	use rmp::core::{Decoder, Packet};
+
+	fn packets(name: &str) -> (rmp::core::Stream, Vec<Packet>) {
+		let mut d = demuxer_for(name);
+		let stream = d.streams().by_kind(StreamKind::Video)[0].clone();
+		let packets =
+			crate::common::read_all(&mut *d).into_iter().filter(|p| p.stream_id == stream.id).collect();
+		(stream, packets)
+	}
+
+	/// (packet, IRAP) of every picture of a clean decode, in display order.
+	pub fn order(name: &str) -> Vec<(u64, bool)> {
+		let (stream, packets) = packets(name);
+		let mut dec = HevcDecoderState::new(&stream.parameters.extradata);
+		let mut out = Vec::new();
+		for p in &packets {
+			out.extend(dec.decode_packet(&p.data, p.pts));
+		}
+		out.extend(dec.drain());
+		assert!(out.iter().all(|p| !p.damaged), "{name}: clean stream reported damage");
+		out.iter().map(|p| (p.seq, p.keyframe)).collect()
+	}
+
+	fn run(
+		policy: ErrorPolicy,
+		stream: &rmp::core::Stream,
+		packets: &[Packet],
+		threads: usize,
+	) -> rmp::Result<Vec<VideoFrame>> {
+		rmp::codecs::threading::with_default_threads(threads, || {
+			let decoder = HevcDecoder::with_error_policy(policy);
+			let mut state = decoder.create_state(&stream.parameters);
+			let mut out = Vec::new();
+			for p in packets {
+				out.extend(decoder.decode(&mut state, p.clone())?.value);
+			}
+			out.extend(decoder.flush(&mut state)?.value);
+			Ok(
+				out
+					.into_iter()
+					.map(|f| match f {
+						Frame::Video(v) => v,
+						_ => panic!("video expected"),
+					})
+					.collect(),
+			)
+		})
+	}
+
+	/// The second half of packet `bad` (slice data: the headers stay
+	/// readable, so its picture still exists) is scrambled.
+	fn damaged(packets: &[Packet], bad: usize) -> Vec<Packet> {
+		let mut damaged = packets.to_vec();
+		let n = damaged[bad].data.len();
+		for (k, b) in damaged[bad].data[n / 2..].iter_mut().enumerate() {
+			*b ^= (k as u8).wrapping_mul(37) | 1;
+		}
+		damaged
+	}
+
+	/// Damage in any packet, IRAP or not, hides the pictures decoded from
+	/// it on until the next IRAP picture is shown; the RASL pictures of a
+	/// CRA (decoded after it, shown before it) stay hidden. Frame count and
+	/// pts are kept, and the output is the same with frame threads.
+	#[test]
+	fn damage_is_concealed_until_the_next_irap_picture() {
+		let name = "hevc/hevc_open_gop.mp4";
+		let (stream, packets) = packets(name);
+		let order = order(name);
+		let clean = run(ErrorPolicy::Conceal, &stream, &packets, 1).unwrap();
+		let mut undetected = 0;
+		for bad in 0..packets.len() {
+			let damaged = damaged(&packets, bad);
+			let one = run(ErrorPolicy::Conceal, &stream, &damaged, 1).unwrap();
+			let what = format!("{name}: packet {bad}");
+			// Scrambled CABAC data can decode to a wrong picture without any
+			// bitstream error: nothing to act on (FFmpeg can't tell either).
+			if one.len() == clean.len() && one.iter().all(|f| !f.corrupt) {
+				undetected += 1;
+				continue;
+			}
+			crate::common::check_reorder_concealment(&what, &order, &clean, &one, bad as u64);
+			for threads in [3, 8] {
+				let many = run(ErrorPolicy::Conceal, &stream, &damaged, threads).unwrap();
+				assert_eq!(many.len(), one.len(), "{what}: {threads} threads");
+				for (a, b) in one.iter().zip(&many) {
+					assert!(
+						a.data() == b.data() && a.corrupt == b.corrupt && a.pts == b.pts,
+						"{what}: {threads} threads"
+					);
+				}
+			}
+		}
+		assert!(undetected <= packets.len() / 8, "{undetected} damaged packets went unnoticed");
+	}
+
+	/// A packet cut short loses its picture (the length prefix no longer
+	/// fits): that is damage too, concealed until the next IRAP picture.
+	#[test]
+	fn a_truncated_packet_is_damage() {
+		let (stream, packets) = packets("hevc/hevc_open_gop.mp4");
+		let clean = run(ErrorPolicy::Conceal, &stream, &packets, 1).unwrap();
+		let mut cut = packets.clone();
+		let n = cut[2].data.len();
+		cut[2].data.truncate(n / 2);
+		let out = run(ErrorPolicy::Conceal, &stream, &cut, 1).unwrap();
+		// One picture fewer; the others up to the CRA are concealed.
+		assert_eq!(out.len(), clean.len() - 1);
+		assert!(out.iter().any(|f| f.corrupt));
+		assert!(out.last().is_some_and(|f| !f.corrupt));
+		assert!(run(ErrorPolicy::Strict, &stream, &cut, 1).is_err());
+	}
+
+	#[test]
+	fn strict_returns_the_error() {
+		let (stream, packets) = packets("hevc/hevc_open_gop.mp4");
+		assert!(run(ErrorPolicy::Strict, &stream, &packets, 1).is_ok());
+		for threads in [1, 3] {
+			assert!(run(ErrorPolicy::Strict, &stream, &damaged(&packets, 5), threads).is_err());
+		}
+	}
+
+	/// After `reset` (a seek), nothing is shown until an IRAP picture: the
+	/// pictures of a GOP joined in the middle predict from pictures the
+	/// decoder never had.
+	#[test]
+	fn a_seek_resyncs_at_the_next_irap_picture() {
+		let name = "hevc/hevc_open_gop.mp4";
+		let (stream, packets) = packets(name);
+		let order = order(name);
+		let decoder = HevcDecoder::with_error_policy(ErrorPolicy::Conceal);
+		let mut state = decoder.create_state(&stream.parameters);
+		// Join at packet 3 of the first GOP.
+		if let rmp::core::State::Video(v) = &mut state
+			&& let rmp::core::CodecPrivate::Hevc(d) = &mut v.private
+		{
+			d.reset();
+		}
+		let mut out = Vec::new();
+		for p in &packets[3..] {
+			out.extend(decoder.decode(&mut state, p.clone()).unwrap().value);
+		}
+		out.extend(decoder.flush(&mut state).unwrap().value);
+		let cra = order.iter().position(|&(seq, irap)| irap && seq > 0).unwrap();
+		// Everything shown before the CRA is hidden, and nothing is repeated
+		// (no good picture before it).
+		assert_eq!(out.len(), order.len() - cra);
+		assert!(out.iter().all(|f| matches!(f, Frame::Video(v) if !v.corrupt)));
 	}
 }

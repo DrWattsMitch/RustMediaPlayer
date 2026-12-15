@@ -247,7 +247,9 @@ For each `trak`:
   same idea as FFmpeg's `mov_build_index`.
 - **`edts/elst`**: see §5.2.
 
-A malformed track is skipped and the rest of the file stays playable.
+A malformed track is skipped and the rest of the file stays playable. A
+damaged or truncated `moov` is walked past its damage too: see
+[ERROR_RESILIENCE.md](ERROR_RESILIENCE.md#damaged-mp4-moov).
 Fragmented files (`mvex` + `moof`) are read too: see
 [FRAGMENTED_MP4_DITHER.md](FRAGMENTED_MP4_DITHER.md) §3.5.
 

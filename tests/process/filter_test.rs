@@ -5,12 +5,13 @@
 
 use crate::common::{fixture, memory};
 use rmp::container::y4m::demuxer::Y4mDemuxer;
+use rmp::core::Pixel;
 use rmp::core::{
 	AudioFrame, Channels, Demuxer, Frame, Resolver, SampleFormat, SampleLayout, VideoFrame,
 };
 use rmp::process::filter::ebur128::EbuR128;
 use rmp::process::filter::overlay::FrameList;
-use rmp::process::{AudioChain, VideoChain};
+use rmp::process::{AudioChain, VideoChain, VideoConverter, VideoOptions, VideoSpec};
 
 fn frames(path: &str) -> Vec<VideoFrame> {
 	let mut demuxer = Y4mDemuxer::new(memory(fixture(path))).unwrap();
@@ -137,4 +138,58 @@ fn loudnorm_normalises_a_programme() {
 	m.add(&samples);
 	assert!((m.integrated() + 16.40).abs() < 0.2, "{}", m.integrated());
 	assert!(m.sample_peak() <= 10f64.powf(-1.0 / 20.0) + 1e-9);
+}
+
+/// `corrupt` flags of everything `chain` outputs for `input`.
+fn corrupt_flags(chain: &mut VideoChain, input: Vec<VideoFrame>) -> Vec<bool> {
+	let mut out: Vec<bool> = Vec::new();
+	for f in input {
+		out.extend(chain.push(f).unwrap().iter().map(|g| g.corrupt));
+	}
+	out.extend(chain.flush().unwrap().iter().map(|g| g.corrupt));
+	out
+}
+
+fn marked(path: &str, bad: &[usize]) -> Vec<VideoFrame> {
+	frames(path).into_iter().enumerate().map(|(i, f)| f.with_corrupt(bad.contains(&i))).collect()
+}
+
+#[test]
+fn filters_that_build_new_frames_keep_the_corrupt_flag() {
+	const MAIN: &str = "process/filters/woven_48x64.y4m";
+	let n = frames(MAIN).len();
+	assert!(n >= 4);
+	let one_to_one: Vec<bool> = (0..n).map(|i| i == 1).collect();
+	for filters in ["crop=iw-10:ih-6:3:3", "pad=64:80:5:5:0x3366cc", "crop=16:16,pad=32:32"] {
+		let mut chain = VideoChain::parse(filters).unwrap();
+		assert_eq!(corrupt_flags(&mut chain, marked(MAIN, &[1])), one_to_one, "{filters}");
+	}
+
+	// yadif builds picture k from k-1, k and k+1 (the ends repeat).
+	let mut chain = VideoChain::parse("yadif").unwrap();
+	let want: Vec<bool> = (0..n).map(|k| k.abs_diff(2) <= 1).collect();
+	assert_eq!(corrupt_flags(&mut chain, marked(MAIN, &[2])), want);
+
+	// overlay: a concealed main picture, then a concealed overlay picture.
+	let logo = || frames("process/filters/logo_12x8.y4m");
+	let mut chain = VideoChain::parse("overlay=W-w-4:H-h-3").unwrap();
+	assert!(chain.set_source(Box::new(FrameList::new(logo()))));
+	assert_eq!(corrupt_flags(&mut chain, marked(MAIN, &[1])), one_to_one);
+	let mut chain = VideoChain::parse("overlay=W-w-4:H-h-3").unwrap();
+	let bad_logo = logo().into_iter().map(|f| f.with_corrupt(true)).collect::<Vec<_>>();
+	assert!(chain.set_source(Box::new(FrameList::new(bad_logo))));
+	assert!(corrupt_flags(&mut chain, marked(MAIN, &[])).iter().all(|&c| c));
+
+	// Scaling and pixel conversion (and the identity shortcut).
+	let input = marked(MAIN, &[0, 2]);
+	let spec = VideoSpec::of(&input[0]);
+	for (w, h, pixel) in
+		[(24, 32, "rgb24"), (48, 64, "yuv444p"), (96, 128, "yuv420p"), (48, 64, "yuv420p")]
+	{
+		let out = VideoSpec::new(w, h, Pixel::from_name(pixel).unwrap());
+		let converter = VideoConverter::new(spec.clone(), out, VideoOptions::default()).unwrap();
+		let got: Vec<bool> = input.iter().map(|f| converter.convert(f).unwrap().corrupt).collect();
+		let want: Vec<bool> = input.iter().map(|f| f.corrupt).collect();
+		assert_eq!(got, want, "{w}x{h} {pixel}");
+	}
 }

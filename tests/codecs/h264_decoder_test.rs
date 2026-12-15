@@ -424,3 +424,215 @@ fn damaged_interlaced_streams_conceal_identically_with_threads() {
 		}
 	}
 }
+
+/// Open GOPs (x264 `keyint=8:open-gop=1:bframes=3:b-pyramid=normal`,
+/// 128x96, 24 frames): an IDR, then non-IDR I pictures with a recovery
+/// point SEI, followed by B-frames that predict from the previous GOP.
+/// Reference: FFmpeg's framecrc.
+#[test]
+fn open_gop_with_recovery_points_is_bit_exact() {
+	let frames = decode("mp4/h264_open_gop.mp4");
+	let reference: Vec<(usize, u32)> = String::from_utf8(fixture("mp4/h264_open_gop.framecrc"))
+		.unwrap()
+		.lines()
+		.filter(|l| !l.starts_with('#'))
+		.map(|l| {
+			let f: Vec<&str> = l.split(',').map(str::trim).collect();
+			(f[4].parse().unwrap(), u32::from_str_radix(f[5].trim_start_matches("0x"), 16).unwrap())
+		})
+		.collect();
+	assert_eq!(frames.len(), reference.len());
+	for (i, (frame, &(bytes, hash))) in frames.iter().zip(&reference).enumerate() {
+		let data = frame.data();
+		assert_eq!(data.len(), bytes, "frame {i}");
+		assert_eq!(adler32(&data), hash, "frame {i} differs from FFmpeg");
+		assert!(!frame.corrupt, "frame {i}");
+	}
+	// Recovery points after the first picture, with leading pictures.
+	let order = error_policy::order("mp4/h264_open_gop.mp4");
+	let rp = order.iter().position(|&(seq, r)| r && seq > 0).unwrap();
+	assert!(order[..rp].iter().any(|&(seq, _)| seq > order[rp].0));
+}
+
+/// FFmpeg framecrc's checksum (Adler-32 started at 0).
+fn adler32(data: &[u8]) -> u32 {
+	let (mut a, mut b) = (0u32, 0u32);
+	for &x in data {
+		a = (a + u32::from(x)) % 65521;
+		b = (b + a) % 65521;
+	}
+	(b << 16) | a
+}
+
+mod error_policy {
+	use super::*;
+	use rmp::codecs::resilience::ErrorPolicy;
+	use rmp::core::VideoFrame;
+
+	/// (packet, resync point) of every picture of a clean decode, in
+	/// display order.
+	pub fn order(path: &str) -> Vec<(u64, bool)> {
+		let (stream, packets) = video(path);
+		let mut dec = H264DecoderState::new(&stream.parameters.extradata);
+		let mut out = Vec::new();
+		for p in &packets {
+			out.extend(dec.decode_packet(&p.data, p.pts).unwrap());
+		}
+		out.extend(dec.flush());
+		assert!(out.iter().all(|p| !p.damaged), "{path}: clean stream reported damage");
+		out.iter().map(|p| (p.seq, p.resync)).collect()
+	}
+
+	fn run(
+		policy: ErrorPolicy,
+		stream: &Stream,
+		packets: &[Packet],
+		threads: usize,
+	) -> rmp::Result<Vec<VideoFrame>> {
+		rmp::codecs::threading::with_default_threads(threads, || {
+			let decoder = H264Decoder::with_error_policy(policy);
+			let mut state = decoder.create_state(&stream.parameters);
+			let mut out = Vec::new();
+			for p in packets {
+				out.extend(decoder.decode(&mut state, p.clone())?.value);
+			}
+			out.extend(decoder.flush(&mut state)?.value);
+			Ok(
+				out
+					.into_iter()
+					.map(|f| match f {
+						Frame::Video(v) => v,
+						_ => panic!("video expected"),
+					})
+					.collect(),
+			)
+		})
+	}
+
+	/// The second half of packet `bad` is scrambled (its slice headers stay
+	/// readable).
+	fn damaged(packets: &[Packet], bad: usize) -> Vec<Packet> {
+		let mut damaged = packets.to_vec();
+		let n = damaged[bad].data.len();
+		for (k, b) in damaged[bad].data[n / 2..].iter_mut().enumerate() {
+			*b ^= (k as u8).wrapping_mul(37) | 1;
+		}
+		damaged
+	}
+
+	/// Clean streams never trip the policy.
+	#[test]
+	fn clean_streams_have_no_concealed_pictures() {
+		for path in [
+			"mp4/h264_cavlc_baseline.mp4",
+			"mp4/h264_high_tools.mp4",
+			"mp4/h264_bframes_aac.mp4",
+			"mp4/h264_hw_refs.mp4",
+			"mp4/h264_open_gop.mp4",
+		] {
+			let (stream, packets) = video(path);
+			let out = run(ErrorPolicy::Strict, &stream, &packets, 1).unwrap();
+			assert_eq!(out.len(), order(path).len(), "{path}");
+			assert!(out.iter().all(|f| !f.corrupt), "{path}");
+		}
+	}
+
+	/// Damage in any packet hides the pictures decoded from it on until the
+	/// next IDR or recovery point picture is shown; the B-frames decoded
+	/// after a recovery point but shown before it stay hidden. Frame count
+	/// and pts are kept, and the output is the same with frame threads.
+	#[test]
+	fn damage_is_concealed_until_the_next_idr_or_recovery_point() {
+		let path = "mp4/h264_open_gop.mp4";
+		let (stream, packets) = video(path);
+		let order = order(path);
+		let clean = run(ErrorPolicy::Conceal, &stream, &packets, 1).unwrap();
+		let mut undetected = 0;
+		for bad in 0..packets.len() {
+			let damaged = damaged(&packets, bad);
+			let one = run(ErrorPolicy::Conceal, &stream, &damaged, 1).unwrap();
+			let what = format!("{path}: packet {bad}");
+			if one.len() == clean.len() && one.iter().all(|f| !f.corrupt) {
+				undetected += 1;
+				continue;
+			}
+			crate::common::check_reorder_concealment(&what, &order, &clean, &one, bad as u64);
+			for threads in [3, 8] {
+				let many = run(ErrorPolicy::Conceal, &stream, &damaged, threads).unwrap();
+				assert_eq!(many.len(), one.len(), "{what}: {threads} threads");
+				for (a, b) in one.iter().zip(&many) {
+					assert!(
+						a.data() == b.data() && a.corrupt == b.corrupt && a.pts == b.pts,
+						"{what}: {threads} threads"
+					);
+				}
+			}
+		}
+		assert!(undetected <= packets.len() / 8, "{undetected} damaged packets went unnoticed");
+	}
+
+	/// The same on a closed-GOP stream with B-frames (resync at IDRs only):
+	/// the clip twice, the second copy starting with an IDR.
+	#[test]
+	fn damage_in_a_closed_gop_is_concealed_until_the_next_idr() {
+		let path = "mp4/h264_bframes_aac.mp4";
+		let (stream, packets) = video(path);
+		let once = order(path);
+		let n = packets.len() as u64;
+		let order: Vec<(u64, bool)> =
+			once.iter().copied().chain(once.iter().map(|&(s, r)| (s + n, r))).collect();
+		let twice: Vec<Packet> = packets.iter().chain(&packets).cloned().collect();
+		let clean = run(ErrorPolicy::Conceal, &stream, &twice, 1).unwrap();
+		// Packets large enough that the scrambled half is slice data (a
+		// scrambled header loses the picture, see `strict_returns_the_error`).
+		let bads: Vec<usize> = (0..packets.len()).filter(|&i| packets[i].data.len() >= 40).collect();
+		assert!(bads.len() >= 4);
+		for bad in bads {
+			let out = run(ErrorPolicy::Conceal, &stream, &damaged(&twice, bad), 1).unwrap();
+			let concealed = crate::common::check_reorder_concealment(
+				&format!("{path}: packet {bad}"),
+				&order,
+				&clean,
+				&out,
+				bad as u64,
+			);
+			// Damage before the first good picture hides pictures instead.
+			assert!(concealed > 0 || out.len() < clean.len(), "packet {bad}");
+		}
+	}
+
+	#[test]
+	fn strict_returns_the_error() {
+		let (stream, packets) = video("mp4/h264_open_gop.mp4");
+		for threads in [1, 3] {
+			assert!(run(ErrorPolicy::Strict, &stream, &damaged(&packets, 5), threads).is_err());
+			let mut cut = packets.clone();
+			let n = cut[2].data.len();
+			cut[2].data.truncate(n / 2);
+			assert!(run(ErrorPolicy::Strict, &stream, &cut, threads).is_err());
+		}
+	}
+
+	/// After `reset` (a seek), nothing is shown until a resync point.
+	#[test]
+	fn a_seek_resyncs_at_the_next_recovery_point() {
+		let path = "mp4/h264_open_gop.mp4";
+		let (stream, packets) = video(path);
+		let order = order(path);
+		let decoder = H264Decoder::with_error_policy(ErrorPolicy::Conceal);
+		let mut state = decoder.create_state(&stream.parameters);
+		if let rmp::core::State::Video(v) = &mut state
+			&& let rmp::core::CodecPrivate::H264(d) = &mut v.private
+		{
+			d.reset();
+		}
+		let mut out = Vec::new();
+		for p in &packets[3..] {
+			out.extend(decoder.decode(&mut state, p.clone()).unwrap().value);
+		}
+		out.extend(decoder.flush(&mut state).unwrap().value);
+		let rp = order.iter().position(|&(seq, r)| r && seq > 0).unwrap();
+		assert_eq!(out.len(), order.len() - rp);
+		assert!(out.iter().all(|f| matches!(f, Frame::Video(v) if !v.corrupt)));
+	}
+}

@@ -306,14 +306,15 @@ impl VideoFilter for Pad {
 				data[at..at + len].copy_from_slice(&src_row[..len]);
 			}
 		}
-		out.push(VideoFrame::from_packed(
+		let padded = VideoFrame::from_packed(
 			buffer.freeze(),
 			w,
 			h,
 			frame.pixel.clone(),
 			frame.keyframe,
 			frame.pts,
-		));
+		);
+		out.push(padded.with_corrupt(frame.corrupt));
 		Ok(())
 	}
 }
