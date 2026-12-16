@@ -9,6 +9,8 @@ license = "Apache-2.0"
 
 [workspace]
 members = [".", "crates/rmp-hwaccel"]
+# Its own workspace (nightly + sanitizers): see fuzz/README.md.
+exclude = ["fuzz"]
 
 [dependencies]
 clap = { version = "4.5.60", features = ["derive"] }

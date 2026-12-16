@@ -23,6 +23,11 @@ fn detects_each_format_from_its_first_bytes() {
 		("ogg/mono.opus", "opus"),
 		("ogg/flac.oga", "flac"),
 		("ogg/vorbis.ogg", "vorbis"),
+		("image/baseline_420.jpg", "mjpeg"),
+		("image/cmyk.jpg", "mjpeg"),
+		("image/rgb.png", "png"),
+		("image/palette_4bit.png", "png"),
+		("mkv/png_vfw.mkv", "png"),
 	] {
 		let data = fixture(path);
 		let head = data[..data.len().min(4096)].to_vec();

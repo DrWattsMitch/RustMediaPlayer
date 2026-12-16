@@ -339,3 +339,99 @@ fn truncated_file_ends_cleanly() {
 	let partial = read_all(&mut cut).len();
 	assert!(partial > 0 && partial < full);
 }
+
+// --- Video for Windows tracks (`V_MS/VFW/FOURCC`). ---
+
+/// FFmpeg muxes PNG as a VfW track with the `MPNG` FourCC.
+#[test]
+fn png_in_vfw_packets_match_ffmpeg() {
+	assert_matches_ffmpeg("png_vfw.mkv");
+	let demuxer = MkvDemuxer::new(memory(fixture("mkv/png_vfw.mkv"))).unwrap();
+	let stream = &demuxer.streams().streams[0];
+	assert_eq!(stream.parameters.codec.id, "png");
+	assert_eq!((stream.parameters.width, stream.parameters.height), (Some(64), Some(48)));
+	// The BITMAPINFOHEADER is not codec data.
+	assert!(stream.parameters.extradata.is_empty());
+	assert!(matches!(stream.metadata.raw.get("codec_tag"), Some(RawValue::String(t)) if t == "MPNG"));
+}
+
+#[test]
+fn png_in_vfw_decodes_like_ffmpeg() {
+	let mut demuxer = MkvDemuxer::new(memory(fixture("mkv/png_vfw.mkv"))).unwrap();
+	let decoded = decode_stream(&mut demuxer, StreamKind::Video);
+	assert_eq!(decoded, fixture("mkv/png_vfw.ffmpeg.rgb24"));
+}
+
+/// A BITMAPINFOHEADER (FFmpeg's `ff_put_bmp_header` layout) with trailing
+/// codec data.
+fn bitmap_info_header(width: i32, height: i32, fourcc: &[u8; 4], extra: &[u8]) -> Vec<u8> {
+	let mut h = Vec::new();
+	h.extend((40 + extra.len() as u32).to_le_bytes());
+	h.extend(width.to_le_bytes());
+	h.extend(height.to_le_bytes());
+	h.extend(1u16.to_le_bytes());
+	h.extend(24u16.to_le_bytes());
+	h.extend_from_slice(fourcc);
+	h.extend([0; 20]);
+	h.extend_from_slice(extra);
+	h
+}
+
+/// Motion JPEG from an AVI remuxed by mkvmerge: no `Video` element, the
+/// frame size only in the BITMAPINFOHEADER (top-down, so negative height).
+#[test]
+fn mjpeg_in_vfw_demuxes_and_decodes() {
+	let jpeg = fixture("image/baseline_420.jpg");
+	let image = rmp::codecs::image::decode(&jpeg).unwrap();
+	let private = bitmap_info_header(image.width as i32, -(image.height as i32), b"MJPG", &[7, 7]);
+	let ebml = element(0x1A45_DFA3, &element(0x4282, b"matroska"));
+	let info = element(0x1549_A966, &uint(0x2AD7B1, 1_000_000));
+	let track = element(
+		0xAE,
+		&[uint(0xD7, 1), uint(0x83, 1), element(0x86, b"V_MS/VFW/FOURCC"), element(0x63A2, &private)]
+			.concat(),
+	);
+	let tracks = element(0x1654_AE6B, &track);
+	let cluster = element(
+		0x1F43_B675,
+		&[
+			uint(0xE7, 0),
+			element(0xA3, &block(1, 0, 0x80, &jpeg)),
+			element(0xA3, &block(1, 40, 0x80, &jpeg)),
+		]
+		.concat(),
+	);
+	let file = [ebml, element(0x1853_8067, &[info, tracks, cluster].concat())].concat();
+
+	let mut demuxer = MkvDemuxer::new(memory(file)).unwrap();
+	let stream = demuxer.streams().streams[0].clone();
+	assert_eq!(stream.parameters.codec.id, "mjpeg");
+	assert_eq!(stream.parameters.width, Some(image.width));
+	assert_eq!(stream.parameters.height, Some(image.height));
+	assert_eq!(stream.parameters.extradata, [7, 7]);
+	let decoded = decode_stream(&mut demuxer, StreamKind::Video);
+	assert_eq!(decoded, [image.data.clone(), image.data].concat());
+}
+
+/// An unknown FourCC still names the stream (lower-cased tag), and has no
+/// decoder rather than being misread.
+#[test]
+fn unknown_vfw_fourcc_is_named_by_its_tag() {
+	let ebml = element(0x1A45_DFA3, &element(0x4282, b"matroska"));
+	let track = element(
+		0xAE,
+		&[
+			uint(0xD7, 1),
+			uint(0x83, 1),
+			element(0x86, b"V_MS/VFW/FOURCC"),
+			element(0x63A2, &bitmap_info_header(8, 8, b"CVID", &[])),
+		]
+		.concat(),
+	);
+	let segment = [element(0x1549_A966, &uint(0x2AD7B1, 1_000_000)), element(0x1654_AE6B, &track)];
+	let file = [ebml, element(0x1853_8067, &segment.concat())].concat();
+	let demuxer = MkvDemuxer::new(memory(file)).unwrap();
+	let stream = &demuxer.streams().streams[0];
+	assert_eq!(stream.parameters.codec.id, "cvid");
+	assert!(Resolver::new().decoder_for(stream).is_err());
+}

@@ -286,3 +286,42 @@ fn raw_video_round_trips_through_v_uncompressed() {
 		assert_eq!(a.data, b.data);
 	}
 }
+
+/// PNG has no native Matroska codec ID: it is written, as by FFmpeg, as a
+/// `V_MS/VFW/FOURCC` track with an `MPNG` BITMAPINFOHEADER.
+#[test]
+fn png_round_trips_through_the_vfw_wrapper() {
+	round_trip_mkv("png_vfw.mkv", false);
+	let mut demuxer = MkvDemuxer::new(memory(fixture("mkv/png_vfw.mkv"))).unwrap();
+	let (bytes, _) = remux(&mut demuxer, false);
+	let back = MkvDemuxer::new(memory(bytes)).unwrap();
+	let stream = &back.streams().streams[0];
+	let get = |key: &str| match stream.metadata.raw.get(key) {
+		Some(RawValue::String(v)) => v.clone(),
+		_ => String::new(),
+	};
+	assert_eq!(get("matroska_codec_id"), "V_MS/VFW/FOURCC");
+	assert_eq!(get("codec_tag"), "MPNG");
+}
+
+/// A still image opened with the image demuxer muxes into Matroska.
+#[test]
+fn png_image_into_mkv() {
+	use rmp::container::image::ImageDemuxer;
+	let png = fixture("image/rgb.png");
+	let mut demuxer = ImageDemuxer::new(memory(png.clone())).unwrap();
+	let (bytes, packets) = remux(&mut demuxer, false);
+	assert_eq!(packets.len(), 1);
+	let mut back = MkvDemuxer::new(memory(bytes)).unwrap();
+	assert_eq!(back.streams().streams[0].parameters.codec.id, "png");
+	assert_eq!(read_all(&mut back)[0].data, png);
+	// WebM can't hold PNG.
+	let mut demuxer = ImageDemuxer::new(memory(png)).unwrap();
+	let mut muxer = MkvMuxer::new(Box::new(MemoryIo::new()), true);
+	assert!(
+		muxer.add(&demuxer.streams().streams[0]).is_err() || {
+			let p = demuxer.read().unwrap().unwrap();
+			muxer.write(p).is_err() || muxer.finish().is_err()
+		}
+	);
+}

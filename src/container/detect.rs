@@ -23,6 +23,12 @@ pub fn detect(data: &[u8], io: Box<dyn Io>) -> Result<Box<dyn Demuxer>> {
 		return y4m::Y4mProbe::create_demuxer(io);
 	}
 
+	// JPEG's SOI + marker and PNG's 8-byte signature; neither is a valid
+	// start for any format below.
+	if crate::container::image::ImageProbe::demuxer_matches(data) {
+		return crate::container::image::ImageProbe::create_demuxer(io);
+	}
+
 	// Before MP3: an ID3v2-tagged FLAC file starts like an MP3.
 	if flac::FlacProbe::demuxer_matches(data) {
 		return flac::FlacProbe::create_demuxer(io);

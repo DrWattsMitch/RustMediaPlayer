@@ -1,0 +1,311 @@
+[package]
+name = "rmp-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rmp-fuzz-harness = { path = "harness" }
+
+# Separate from RMP's workspace: libFuzzer needs nightly and sanitizer
+# flags that the main build must not see.
+[workspace]
+members = [".", "harness"]
+
+[profile.release]
+# Symbols for readable crash stacks; overflow checks catch arithmetic
+# that wraps silently in RMP's release build.
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "demux_wav"
+path = "fuzz_targets/demux_wav.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_y4m"
+path = "fuzz_targets/demux_y4m.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_flac"
+path = "fuzz_targets/demux_flac.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_mkv"
+path = "fuzz_targets/demux_mkv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_ogg"
+path = "fuzz_targets/demux_ogg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_mp4"
+path = "fuzz_targets/demux_mp4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_mpegps"
+path = "fuzz_targets/demux_mpegps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_mpegvideo"
+path = "fuzz_targets/demux_mpegvideo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_mpegts"
+path = "fuzz_targets/demux_mpegts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_webvtt"
+path = "fuzz_targets/demux_webvtt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_ass"
+path = "fuzz_targets/demux_ass.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_srt"
+path = "fuzz_targets/demux_srt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_sup"
+path = "fuzz_targets/demux_sup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_ac3"
+path = "fuzz_targets/demux_ac3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_adts"
+path = "fuzz_targets/demux_adts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_mp3"
+path = "fuzz_targets/demux_mp3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_image"
+path = "fuzz_targets/demux_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_pcm"
+path = "fuzz_targets/decode_pcm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_adpcm"
+path = "fuzz_targets/decode_adpcm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_mp3"
+path = "fuzz_targets/decode_mp3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_aac"
+path = "fuzz_targets/decode_aac.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_ac3"
+path = "fuzz_targets/decode_ac3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_flac"
+path = "fuzz_targets/decode_flac.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_alac"
+path = "fuzz_targets/decode_alac.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_opus"
+path = "fuzz_targets/decode_opus.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_vorbis"
+path = "fuzz_targets/decode_vorbis.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_h264"
+path = "fuzz_targets/decode_h264.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_hevc"
+path = "fuzz_targets/decode_hevc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_vp8"
+path = "fuzz_targets/decode_vp8.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_vp9"
+path = "fuzz_targets/decode_vp9.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_av1"
+path = "fuzz_targets/decode_av1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_mpeg2"
+path = "fuzz_targets/decode_mpeg2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_image"
+path = "fuzz_targets/decode_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_rawvideo"
+path = "fuzz_targets/decode_rawvideo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_text_subtitle"
+path = "fuzz_targets/decode_text_subtitle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_bitmap_subtitle"
+path = "fuzz_targets/decode_bitmap_subtitle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "detect"
+path = "fuzz_targets/detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pipeline"
+path = "fuzz_targets/pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hls_playlist"
+path = "fuzz_targets/hls_playlist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dash_manifest"
+path = "fuzz_targets/dash_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vfw_header"
+path = "fuzz_targets/vfw_header.rs"
+test = false
+doc = false
+bench = false

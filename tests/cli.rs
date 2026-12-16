@@ -44,6 +44,17 @@ fn inspect_lists_streams_and_packets() {
 }
 
 #[test]
+fn inspects_still_images() {
+	let (ok, out, err) = rmp(&["-i", &fixture("image/baseline_420.jpg")]);
+	assert!(ok, "{err}");
+	assert!(out.contains("Stream #0: video mjpeg"), "{out}");
+	let (ok, out, err) = rmp(&["-i", &fixture("image/rgb.png"), "--show"]);
+	assert!(ok, "{err}");
+	assert!(out.contains("Stream #0: video png"), "{out}");
+	assert_eq!(out.lines().filter(|l| l.starts_with("  0 ")).count(), 1, "{out}");
+}
+
+#[test]
 fn ogg_opus_decode_drops_pre_skip_and_end_padding() {
 	// mono.opus: last granule 96 312, pre-skip 312, end padding 648, so
 	// 96 000 samples are audible (FFmpeg's `-c:a pcm_s16le` gives the same).

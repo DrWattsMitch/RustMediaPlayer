@@ -80,6 +80,10 @@ ff -f lavfi -i testsrc2=s=64x48:r=25:d=1 -f lavfi -i "sine=f=440:d=1" -i /tmp/rm
 # Live WebM: unknown element sizes, no cues or duration.
 ff -f lavfi -i testsrc2=s=64x48:r=25:d=1 -f lavfi -i "sine=f=440:d=1" -c:v libvpx-vp9 -deadline realtime \
 	-c:a libopus -ac 1 -b:a 32k -metadata title="WebM clip" -f webm -live 1 mkv/live_vp9_opus.webm
+# PNG has no native Matroska ID: FFmpeg writes a V_MS/VFW/FOURCC track
+# (BITMAPINFOHEADER, FourCC MPNG).
+ff -f lavfi -i testsrc2=s=64x48:r=5 -frames:v 3 -c:v png -pix_fmt rgb24 mkv/png_vfw.mkv
+ff -i mkv/png_vfw.mkv -f rawvideo -pix_fmt rgb24 mkv/png_vfw.ffmpeg.rgb24
 for f in mkv/*.mkv mkv/*.webm; do packets "$f"; done
 
 ff -f lavfi -i "aevalsrc='0.5*sin(2*PI*440*t)|0.4*sin(2*PI*554*t)':s=44100:d=0.5" -c:a flac \

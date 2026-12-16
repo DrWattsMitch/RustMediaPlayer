@@ -1,0 +1,10 @@
+# LeakSanitizer suppressions for the fuzz targets (LSAN_OPTIONS=suppressions=fuzz/lsan.supp).
+#
+# rav1d 1.1.0's dav1d-compatible C API leaks one small Arc (the ITU-T T.35
+# metadata of `Rav1dPicture::default()`) per `dav1d_get_picture` and per
+# `dav1d_picture_unref`: both build a default picture and convert it into a
+# raw `Dav1dPicture`, which nothing frees. RMP releases every picture it
+# gets; the leak is upstream (~48 bytes per call). Remove these lines once
+# rav1d is upgraded past the fix, so leaks in RMP's own AV1 glue show again.
+leak:dav1d_get_picture
+leak:dav1d_picture_unref

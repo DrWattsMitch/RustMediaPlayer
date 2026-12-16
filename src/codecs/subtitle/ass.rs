@@ -252,7 +252,13 @@ pub fn parse_time(s: &str) -> Option<u64> {
 		1 => digits.parse::<u64>().ok()? * 10,
 		_ => digits.parse::<u64>().ok()?,
 	};
-	Some(((h * 60 + m) * 60 + sec) * 100 + cs)
+	// Checked: a huge hour field is invalid, not a wrapped time.
+	h.checked_mul(60)?
+		.checked_add(m)?
+		.checked_mul(60)?
+		.checked_add(sec)?
+		.checked_mul(100)?
+		.checked_add(cs)
 }
 
 /// `H:MM:SS.CC` from centiseconds, as ASS writes it.
@@ -348,6 +354,13 @@ pub fn parse_packet(data: &str) -> Option<EventPacket> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn huge_hours_are_rejected_not_wrapped() {
+		// Found by `cargo fuzz` (demux_ass): overflowed with overflow checks on.
+		assert_eq!(parse_time("100000000000000000:00:00.00"), None);
+		assert_eq!(parse_time("1:02:03.45"), Some(372_345));
+	}
 
 	const HEADER: &str = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nWrapStyle: 2\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,10,10,30,1\nStyle: Sign,Times,36,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,1,0,0,100,100,0,0,1,1,0,8,0,0,15,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
 

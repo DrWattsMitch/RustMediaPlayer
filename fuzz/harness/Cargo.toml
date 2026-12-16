@@ -1,0 +1,17 @@
+[package]
+name = "rmp-fuzz-harness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Fuzz harness shared by RMP's cargo-fuzz targets, replay and seed tools."
+license = "Apache-2.0"
+
+[lib]
+name = "rmp_fuzz"
+
+[features]
+default = ["av1"]
+av1 = ["rmp/av1"]
+
+[dependencies]
+rmp = { path = "../..", default-features = false }

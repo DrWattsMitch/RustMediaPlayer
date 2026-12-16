@@ -6,7 +6,7 @@
 
 use super::ebml::{self, Children, id};
 use crate::codecs::flac;
-use crate::container::xiph;
+use crate::container::{vfw, xiph};
 use crate::core::{
 	CodecId, ContentLight, HdrMetadata, MasteringDisplay, Metadata, Parameters, RawValue, Stream,
 	StreamId, StreamKind, TimeBase,
@@ -16,6 +16,10 @@ use crate::core::{
 const TYPE_VIDEO: u64 = 1;
 const TYPE_AUDIO: u64 = 2;
 const TYPE_SUBTITLE: u64 = 17;
+
+/// Video for Windows compatibility codec ID: `CodecPrivate` is a
+/// `BITMAPINFOHEADER` whose FourCC names the codec.
+pub const VFW_CODEC_ID: &str = "V_MS/VFW/FOURCC";
 
 /// Largest `CodecPrivate` accepted (real ones are at most a few KB; Vorbis
 /// headers with big comment blocks can reach a few hundred KB).
@@ -233,7 +237,22 @@ pub fn parse_entry(entry: &[u8], index: usize, time_base: TimeBase) -> Result<Tr
 		parameters.channels = u8::try_from(channels).ok().filter(|&c| c > 0);
 		bit_depth = ebml::child_uint(audio, id::BIT_DEPTH, 0);
 	}
-	let codec = codec_name(&codec_id, bit_depth);
+	let mut codec = codec_name(&codec_id, bit_depth);
+	let mut codec_tag = None;
+	if codec_id == VFW_CODEC_ID {
+		// The codec is named by the BITMAPINFOHEADER's FourCC; the codec
+		// data proper follows its 40 bytes (FFmpeg's matroskadec).
+		if let Some(header) = vfw::BitmapInfoHeader::parse(private) {
+			parameters.width = parameters.width.or(Some(header.width).filter(|&w| w > 0));
+			parameters.height = parameters.height.or(Some(header.height).filter(|&h| h > 0));
+			codec = match header.codec() {
+				Some(name) => name.to_string(),
+				None => String::from_utf8_lossy(&header.compression).trim().to_ascii_lowercase(),
+			};
+			codec_tag = Some(String::from_utf8_lossy(&header.compression).into_owned());
+			parameters.extradata = header.extradata;
+		}
+	}
 
 	match codec.as_str() {
 		"aac" if parameters.extradata.is_empty() => {
@@ -311,6 +330,9 @@ pub fn parse_entry(entry: &[u8], index: usize, time_base: TimeBase) -> Result<Tr
 	}
 	let uid = ebml::child_uint(entry, id::TRACK_UID, 0);
 	metadata.raw.insert("matroska_codec_id".into(), RawValue::String(codec_id));
+	if let Some(tag) = codec_tag {
+		metadata.raw.insert("codec_tag".into(), RawValue::String(tag));
+	}
 
 	let stream =
 		Stream { id: StreamId(index), kind, time_base, duration: None, parameters, metadata };
@@ -435,6 +457,8 @@ fn mux_codec_id(codec: &str) -> Option<(&'static str, Option<u8>)> {
 		"mpeg1video" => ("V_MPEG1", None),
 		"mpeg2video" => ("V_MPEG2", None),
 		"mjpeg" => ("V_MJPEG", None),
+		// No native Matroska ID: FFmpeg wraps it in a BITMAPINFOHEADER.
+		"png" => (VFW_CODEC_ID, None),
 		"theora" => ("V_THEORA", None),
 		"prores" => ("V_PRORES", None),
 		"ffv1" => ("V_FFV1", None),
@@ -529,6 +553,13 @@ pub fn mux_codec(parameters: &Parameters, webm: bool) -> Result<MuxCodec, &'stat
 			Vec::new()
 		}
 		_ if codec.starts_with("pcm_") => Vec::new(),
+		_ if codec_id == VFW_CODEC_ID => {
+			let fourcc = vfw::fourcc_for(codec).ok_or("codec not supported by matroska")?;
+			let (Some(width), Some(height)) = (parameters.width, parameters.height) else {
+				return Err("video for windows tracks need the frame size");
+			};
+			vfw::put_header(width, height, fourcc, extradata)
+		}
 		_ => extradata.clone(),
 	};
 	Ok(MuxCodec { codec_id, private, bit_depth, colour_space })

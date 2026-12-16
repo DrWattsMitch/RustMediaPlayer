@@ -345,7 +345,9 @@ Containers:
   tags, attachments (cover art) and subtitle tracks. Mux with SeekHead,
   cues, tags, attachments, Opus `CodecDelay`/`DiscardPadding`, raw video
   (`V_UNCOMPRESSED`), and WebM's codec rules; remuxes are packet-identical
-  to the source in `ffprobe`.
+  to the source in `ffprobe`. Video for Windows tracks (`V_MS/VFW/FOURCC`,
+  e.g. Motion JPEG or PNG remuxed from AVI) are named by their
+  `BITMAPINFOHEADER` FourCC; PNG is written in that wrapper, as by FFmpeg.
 - **FLAC** (`.flac`): demux (with seek table and bisection seeking) and mux
   (STREAMINFO with MD5, Vorbis comments, pictures).
 - **Ogg** (`.ogg`, `.opus`, `.oga`): demux and mux of Opus, FLAC and Vorbis
@@ -432,7 +434,10 @@ Codecs:
   pages render identically to FFmpeg.
 - **JPEG and PNG**: baseline/progressive JPEG (planes bit-exact with
   FFmpeg) and every kind of PNG, for cover art (`AttachedImage::decode`,
-  `Image::to_rgba`) and for Motion JPEG / PNG video streams.
+  `Image::to_rgba`) and for Motion JPEG / PNG video streams. A JPEG or
+  PNG file is also an input of its own (`rmp -i cover.jpg`): one video
+  stream, one frame per image, with back-to-back images (`cat *.jpg`, raw
+  `.mjpeg`) split at 25 fps like FFmpeg's `jpeg_pipe` / `png_pipe`.
 
 Processing (`rmp::process`), so files can be transcoded and not only
 remuxed: sample-format conversion, resampling (polyphase windowed sinc),
@@ -459,7 +464,8 @@ MP1/MP2, DVD program streams, PGS/DVB subtitles, JPEG/PNG) and
 [docs/THREADING.md](docs/THREADING.md) (H.264 and HEVC frame threads, HEVC
 WPP rows, VP9 tile threads, the transcode pipeline and how they compare with FFmpeg) and
 [docs/ZERO_COPY.md](docs/ZERO_COPY.md) (reference-counted frames and buffer
-pools) for how each part
+pools) and [docs/FUZZING_IMAGE_VFW.md](docs/FUZZING_IMAGE_VFW.md) (the
+`cargo fuzz` targets, still-image input, Matroska VfW tracks) for how each part
 works and how to extend it. The examples show single features in a few
 lines each:
 

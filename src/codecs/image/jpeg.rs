@@ -91,6 +91,11 @@ impl Huffman {
 			valptr[len] = k as i32;
 			mincode[len] = code;
 			for _ in 0..n {
+				// Checked before the code is used: an over-subscribed length
+				// would index past the fast table.
+				if code >= 1 << len {
+					return Err("jpeg: over-subscribed huffman table");
+				}
 				if len as u32 <= FAST_BITS {
 					let shift = FAST_BITS - len as u32;
 					let first = (code as usize) << shift;
@@ -102,9 +107,6 @@ impl Huffman {
 				k += 1;
 			}
 			maxcode[len] = if n > 0 { code - 1 } else { -1 };
-			if code > 1 << len {
-				return Err("jpeg: over-subscribed huffman table");
-			}
 			code <<= 1;
 		}
 		maxcode[17] = i32::MAX;
@@ -802,6 +804,17 @@ fn ac_refine(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn over_subscribed_huffman_table_is_an_error() {
+		// Found by `cargo fuzz` (decode_image): three 1-bit codes indexed
+		// past the fast table before the over-subscription check.
+		let mut bits = [0u8; 16];
+		bits[0] = 3;
+		assert!(Huffman::new(&bits, &[0, 1, 2]).is_err());
+		bits[0] = 2;
+		assert!(Huffman::new(&bits, &[0, 1]).is_ok());
+	}
 
 	#[test]
 	fn standard_tables_build() {

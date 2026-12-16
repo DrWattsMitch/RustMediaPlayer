@@ -159,7 +159,8 @@ fn byte_range(value: &str, previous_end: Option<u64>) -> Option<ByteRange> {
 
 fn parse_iv(value: &str) -> Option<[u8; 16]> {
 	let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"))?;
-	if hex.len() > 32 || hex.is_empty() {
+	// ASCII hex only: the slicing below is by byte.
+	if hex.len() > 32 || hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
 		return None;
 	}
 	let padded = format!("{hex:0>32}");
@@ -337,6 +338,13 @@ pub fn parse(text: &str, base: &str) -> Result<Playlist> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn non_ascii_iv_is_rejected() {
+		// Found by `cargo fuzz` (hls_playlist): sliced inside a UTF-8 character.
+		assert_eq!(parse_iv("0x\u{fffd}0000000000000000000000000000"), None);
+		assert_eq!(parse_iv("0x1"), Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+	}
 
 	const MASTER: &str = "#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/en.m3u8\"
