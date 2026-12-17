@@ -131,6 +131,9 @@ pub struct Mpeg2DecoderState {
 	pub skipped_pictures: u64,
 	/// Macroblocks concealed after damaged slices.
 	pub concealed_macroblocks: u64,
+	/// Per slice thread beyond the first: a frame to decode into and the
+	/// macroblocks it decoded (reused from picture to picture).
+	scratch: Vec<(Frame, Vec<bool>)>,
 }
 
 impl Default for Mpeg2DecoderState {
@@ -156,6 +159,7 @@ impl Mpeg2DecoderState {
 			error: None,
 			skipped_pictures: 0,
 			concealed_macroblocks: 0,
+			scratch: Vec::new(),
 		}
 	}
 
@@ -226,7 +230,13 @@ impl Mpeg2DecoderState {
 		mut pts: Option<Time>,
 		out: &mut Vec<Arc<DecodedPicture>>,
 	) -> Result<()> {
+		// Slices of the current picture, decoded together (possibly in
+		// parallel) once a start code that isn't a slice comes.
+		let mut slices: Vec<(u8, &[u8])> = Vec::new();
 		for (code, body) in header::start_codes(data) {
+			if !(header::SLICE_MIN..=header::SLICE_MAX).contains(&code) {
+				self.run_slices(&mut slices);
+			}
 			let sequence_extension =
 				code == header::EXTENSION && body.first().is_some_and(|b| b >> 4 == 1);
 			if code != header::SEQUENCE_HEADER && !sequence_extension {
@@ -264,12 +274,13 @@ impl Mpeg2DecoderState {
 						// which clears the flag.
 						self.picture_started = true;
 					}
-					self.slice(code, body)?;
+					slices.push((code, body));
 				}
 				header::SEQUENCE_END => self.finish_frame(out),
 				_ => {}
 			}
 		}
+		self.run_slices(&mut slices);
 		self.commit_sequence(out);
 		Ok(())
 	}
@@ -366,29 +377,120 @@ impl Mpeg2DecoderState {
 		}));
 	}
 
-	fn slice(&mut self, code: u8, data: &[u8]) -> Result<()> {
-		let (Some(seq), Some(cur)) = (&self.seq, &mut self.cur) else { return Ok(()) };
-		if cur.skip {
-			return Ok(());
+	/// Decodes the buffered `slices` of the current picture and empties the
+	/// buffer. With more than one thread they are split into runs of
+	/// consecutive slices of about equal size (FFmpeg's MPEG-2 slice
+	/// threads): the first run is decoded on this thread straight into the
+	/// picture, each other run on its own thread into a scratch frame,
+	/// whose decoded macroblocks are then copied in, in slice order. Slices
+	/// are independent (each restarts its predictors) and read only
+	/// reference frames, so the picture is the same as decoding them one by
+	/// one. Pictures that read their own frame (the second field of a P
+	/// frame, or a missing reference) are decoded one slice at a time.
+	fn run_slices(&mut self, slices: &mut Vec<(u8, &[u8])>) {
+		if slices.is_empty() {
+			return;
 		}
-		let pic = &cur.header;
-		let mb_rows = if pic.is_field() { seq.mb_height() / 2 } else { seq.mb_height() };
-		let (fwd, bwd) = match pic.kind {
-			PictureType::P => (self.refs[1].as_deref().map(|p| &p.frame), None),
-			PictureType::B => {
-				(self.refs[0].as_deref().map(|p| &p.frame), self.refs[1].as_deref().map(|p| &p.frame))
+		let threads = crate::codecs::threading::default_threads().min(slices.len());
+		let parallel = threads > 1
+			&& self.cur.as_ref().is_some_and(|c| {
+				let refs_ok = match c.header.kind {
+					PictureType::I => true,
+					PictureType::P => self.refs[1].is_some() && !c.second_field,
+					PictureType::B => self.refs[0].is_some() && self.refs[1].is_some(),
+					PictureType::D => false,
+				};
+				!c.skip && refs_ok
+			});
+		if parallel {
+			self.slices_parallel(slices, threads);
+		} else {
+			for &(code, body) in slices.iter() {
+				self.slice(code, body);
 			}
-			_ => (None, None),
+		}
+		slices.clear();
+	}
+
+	fn slices_parallel(&mut self, slices: &[(u8, &[u8])], threads: usize) {
+		let (Some(seq), Some(cur)) = (&self.seq, &mut self.cur) else { return };
+		let InProgress { frame, done, header: pic, corrupt, second_field, .. } = &mut **cur;
+		let ctx = pic_ctx(seq, pic, &self.refs, *second_field);
+		let position_extension = seq.mpeg2 && seq.height > 2800;
+		// Runs of consecutive slices with about the same number of bytes.
+		let total: usize = slices.iter().map(|s| s.1.len()).sum();
+		let mut groups = Vec::with_capacity(threads);
+		let (mut start, mut acc) = (0, 0);
+		for k in 1..threads {
+			let target = total * k / threads;
+			let mut end = start;
+			while end < slices.len() && (end == start || acc + slices[end].1.len() <= target) {
+				acc += slices[end].1.len();
+				end += 1;
+			}
+			if end > start {
+				groups.push(start..end);
+			}
+			start = end;
+		}
+		if start < slices.len() {
+			groups.push(start..slices.len());
+		}
+		let mbs = done.len();
+		let fresh = Frame::new_layout(seq);
+		self.scratch.retain(|(f, _)| f.stride == fresh.stride && f.rows == fresh.rows);
+		while self.scratch.len() + 1 < groups.len() {
+			self.scratch.push((Frame::new(seq), Vec::new()));
+		}
+		let decode = |range: std::ops::Range<usize>, f: &mut Frame, d: &mut [bool]| {
+			range
+				.map(|i| {
+					let (code, data) = slices[i];
+					let row = usize::from(code) - 1;
+					slice::decode_slice(&ctx, f, d, row, position_extension, data).err()
+				})
+				.collect::<Vec<_>>()
 		};
-		let ctx = PicCtx {
-			seq,
-			pic,
-			mb_width: seq.mb_width(),
-			mb_rows,
-			fwd,
-			bwd,
-			second_field: cur.second_field,
-		};
+		let errors: Vec<Option<SliceError>> = std::thread::scope(|s| {
+			let decode = &decode;
+			let workers: Vec<_> = groups[1..]
+				.iter()
+				.zip(self.scratch.iter_mut())
+				.map(|(g, (f, d))| {
+					d.clear();
+					d.resize(mbs, false);
+					let g = g.clone();
+					s.spawn(move || decode(g, f, d))
+				})
+				.collect();
+			let mut errors = decode(groups[0].clone(), frame, done);
+			for (w, g) in workers.into_iter().zip(&groups[1..]) {
+				// A worker that panicked has aborted the process already
+				// (`panic = "abort"`); otherwise count its slices as lost.
+				errors.extend(w.join().unwrap_or_else(|_| vec![Some(SliceError::Truncated); g.len()]));
+			}
+			errors
+		});
+		for (f, d) in self.scratch.iter().take(groups.len() - 1) {
+			slice::copy_macroblocks(&ctx, frame, f, d);
+			for (a, &b) in done.iter_mut().zip(d) {
+				*a |= b;
+			}
+		}
+		for e in errors.into_iter().flatten() {
+			*corrupt = true;
+			if self.policy == ErrorPolicy::Strict && self.error.is_none() {
+				self.error = Some(slice_error(e));
+			}
+		}
+	}
+
+	fn slice(&mut self, code: u8, data: &[u8]) {
+		let (Some(seq), Some(cur)) = (&self.seq, &mut self.cur) else { return };
+		if cur.skip {
+			return;
+		}
+		let ctx = pic_ctx(seq, &cur.header, &self.refs, cur.second_field);
 		// slice_vertical_position_extension (§6.3.16) above 2800 lines.
 		let position_extension = seq.mpeg2 && seq.height > 2800;
 		let row = usize::from(code) - 1;
@@ -397,13 +499,9 @@ impl Mpeg2DecoderState {
 		{
 			cur.corrupt = true;
 			if self.policy == ErrorPolicy::Strict && self.error.is_none() {
-				self.error = Some(match e {
-					SliceError::Invalid(what) => what,
-					SliceError::Truncated => "mpeg2: truncated slice",
-				});
+				self.error = Some(slice_error(e));
 			}
 		}
-		Ok(())
 	}
 
 	/// Ends the current picture (a frame, or a field of a pair): conceals
@@ -496,6 +594,30 @@ impl Mpeg2DecoderState {
 
 /// Copies each decoded line of the `bottom` (or top) field over the missing
 /// field's line next to it.
+/// The decoding context of picture `pic`: its references come from `refs`
+/// (`[older, newer]`).
+fn pic_ctx<'a>(
+	seq: &'a Sequence,
+	pic: &'a Picture,
+	refs: &'a [Option<Arc<DecodedPicture>>; 2],
+	second_field: bool,
+) -> PicCtx<'a> {
+	let mb_rows = if pic.is_field() { seq.mb_height() / 2 } else { seq.mb_height() };
+	let (fwd, bwd) = match pic.kind {
+		PictureType::P => (refs[1].as_deref().map(|p| &p.frame), None),
+		PictureType::B => (refs[0].as_deref().map(|p| &p.frame), refs[1].as_deref().map(|p| &p.frame)),
+		_ => (None, None),
+	};
+	PicCtx { seq, pic, mb_width: seq.mb_width(), mb_rows, fwd, bwd, second_field }
+}
+
+fn slice_error(e: SliceError) -> &'static str {
+	match e {
+		SliceError::Invalid(what) => what,
+		SliceError::Truncated => "mpeg2: truncated slice",
+	}
+}
+
 fn fill_missing_field(frame: &mut Frame, bottom: bool) {
 	for c in 0..3 {
 		let stride = frame.stride[c];

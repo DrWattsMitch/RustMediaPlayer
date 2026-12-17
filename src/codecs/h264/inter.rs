@@ -380,8 +380,23 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 		Ok(())
 	}
 
-	/// Weighting for a block predicted from `refs` (8.4.2.3).
+	/// Weighting for a block predicted from `refs` (8.4.2.3). Weights that
+	/// leave every sample as it is (a weight of `1 << log_wd` and no offset
+	/// on each list used, such as implicit 32/32) come back as `Default`:
+	/// 8-270 and 8-301 then reduce exactly to the default copy and
+	/// `(a + b + 1) >> 1`, as FFmpeg also takes the plain path for them.
 	fn weighting(&self, refs: [i8; 2], comp: usize) -> Weighting {
+		match self.weighting_raw(refs, comp) {
+			Weighting::Weighted { log_wd, w, o }
+				if (0..2).all(|l| refs[l] < 0 || (w[l] == 1 << log_wd && o[l] == 0)) =>
+			{
+				Weighting::Default
+			}
+			wt => wt,
+		}
+	}
+
+	fn weighting_raw(&self, refs: [i8; 2], comp: usize) -> Weighting {
 		let explicit = match self.h.slice_type {
 			SliceType::P => self.pps.weighted_pred,
 			SliceType::B => self.pps.weighted_bipred_idc == 1,
@@ -437,9 +452,126 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 	/// Predicts one rectangle (4x4 units) from its motion into the frame.
 	fn mc_rect(&mut self, cur: &MbInfo, x4: usize, y4: usize, w4: usize, h4: usize) -> MbResult<()> {
 		let mut buf = self.mc_buf.take().unwrap_or_default();
-		let done = self.mc_rect_into(&mut buf, cur, x4, y4, w4, h4);
+		let done = match self.mc_rect_direct(cur, x4, y4, w4, h4) {
+			Ok(true) => Ok(()),
+			Ok(false) => self.mc_rect_into(&mut buf, cur, x4, y4, w4, h4),
+			Err(e) => Err(e),
+		};
 		self.mc_buf = Some(buf);
 		done
+	}
+
+	/// The common case of [`Self::mc_rect`] without the prediction scratch:
+	/// 8-bit samples, default weighting, blocks at least 8 wide, and
+	/// references other than the frame being decoded. List 0's prediction
+	/// is written straight into the picture and list 1's averaged into it,
+	/// as FFmpeg's `put_`/`avg_` motion compensation does; the samples are
+	/// the ones [`Self::mc_rect_into`] would store. Returns `false`, having
+	/// done nothing, for every other block.
+	fn mc_rect_direct(
+		&mut self,
+		cur: &MbInfo,
+		x4: usize,
+		y4: usize,
+		w4: usize,
+		h4: usize,
+	) -> MbResult<bool> {
+		let idx = y4 * 4 + x4;
+		let b8 = b8_of(idx);
+		let refs = [cur.ref_idx[0][b8], cur.ref_idx[1][b8]];
+		let (bw, bh) = (w4 * 4, h4 * 4);
+		if T::narrow(&[]).is_none()
+			|| !crate::simd::enabled()
+			|| (0..3).any(|c| !matches!(self.weighting(refs, c), Weighting::Default))
+		{
+			return Ok(false);
+		}
+		let mut pics = [None, None];
+		for list in 0..2 {
+			if refs[list] < 0 {
+				continue;
+			}
+			let r = self
+				.list(list)
+				.get(refs[list] as usize)
+				.and_then(|r| r.as_ref())
+				.ok_or(BadMb("reference picture missing"))?;
+			if r.pic.id == self.cur_id {
+				return Ok(false);
+			}
+			pics[list] = Some(r.clone());
+		}
+		let (field, mx0, my0) = self.mb_view();
+		let px = mx0 + x4 * 4;
+		let py = my0 + y4 * 4;
+		let c422 = self.c422;
+		let (cbw, cbh) = (bw / 2, if c422 { bh } else { bh / 2 });
+		let (cpx, cpy) = (px / 2, if c422 { py } else { py / 2 });
+		let max = self.max;
+		let mut first = true;
+		for (list, r) in pics.iter().enumerate() {
+			let Some(r) = r else { continue };
+			let mv = cur.mv[list][idx];
+			let (mx, my) = (i32::from(mv[0]), i32::from(mv[1]));
+			let (lx, ly) = (px as i32 + (mx >> 2), py as i32 + (my >> 2));
+			let rpar = r.parity;
+			let mcy = match (c422, field, rpar) {
+				(false, Some(cp), Some(rp)) => my + 2 * (cp as i32 - rp as i32),
+				_ => my,
+			};
+			let (cx, cfx) = (cpx as i32 + (mx >> 3), mx & 7);
+			let (cy, cfy) = if c422 {
+				(cpy as i32 + (mcy >> 2), (mcy & 3) << 1)
+			} else {
+				(cpy as i32 + (mcy >> 3), mcy & 7)
+			};
+			let need = self.ref_need(r, mv, py, bh);
+			let avg = !first;
+			first = false;
+			let f = &mut *self.f;
+			let (y, cb, cr) = (&mut f.y, &mut f.cb, &mut f.cr);
+			r.pic.data.with_awaited(need, |p| {
+				let planes = [(&p.y, &mut *y), (&p.cb, &mut *cb), (&p.cr, &mut *cr)];
+				for (k, (src, dst)) in planes.into_iter().enumerate() {
+					let src = src.src(rpar, max);
+					let mut dst = dst.dst(field, max);
+					let (Some(s8), Some(d8)) = (T::narrow_src(&src), T::narrow_dst(&mut dst)) else {
+						continue;
+					};
+					let stride = d8.stride;
+					if k == 0 {
+						let at = d8.idx(px, py);
+						super::simd::mc_luma_to(
+							&s8,
+							lx,
+							ly,
+							mx & 3,
+							my & 3,
+							bw,
+							bh,
+							&mut d8.data[at..],
+							stride,
+							avg,
+						);
+					} else {
+						let at = d8.idx(cpx, cpy);
+						super::simd::mc_chroma_to(
+							&s8,
+							cx,
+							cy,
+							cfx,
+							cfy,
+							cbw,
+							cbh,
+							&mut d8.data[at..],
+							stride,
+							avg,
+						);
+					}
+				}
+			});
+		}
+		Ok(true)
 	}
 
 	/// [`Self::mc_rect`] with the prediction scratch `buf`, which holds
@@ -642,8 +774,23 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 		match (cur.kind, mb_type) {
 			(MbKind::PSkip, _) => push((0, 0, 4, 4)),
 			(MbKind::BSkip, _) | (_, Some(MbType::Direct)) => {
-				for b8 in 0..4 {
-					direct_rects(&mut push, b8);
+				// Direct prediction is derived per 8x8 (or 4x4) block, but
+				// it is often uniform across the macroblock; predicting a
+				// uniform area in one call gives the same samples (each
+				// sample depends only on its position, vector and
+				// reference) with a quarter of the calls, as FFmpeg's
+				// direct prediction does when it sets MB_TYPE_16x16.
+				if uniform_motion(cur, 0, 4) {
+					push((0, 0, 4, 4));
+				} else {
+					for b8 in 0..4 {
+						let (bx, by) = ((b8 % 2) * 2, (b8 / 2) * 2);
+						if !direct_8x8 && uniform_motion(cur, b8, 1) {
+							push((bx, by, 2, 2));
+						} else {
+							direct_rects(&mut push, b8);
+						}
+					}
 				}
 			}
 			(_, Some(MbType::Inter { shape: Shape::S16x16, .. })) => push((0, 0, 4, 4)),
@@ -689,4 +836,26 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 		}
 		Ok(())
 	}
+}
+
+/// Whether `b8s` 8x8 blocks from `first` (all four, or just `first`) share
+/// one reference per list and one motion vector per list across all their
+/// 4x4 blocks, so they can be predicted as one rectangle.
+fn uniform_motion(cur: &MbInfo, first: usize, b8s: usize) -> bool {
+	let (bx, by) = ((first % 2) * 2, (first / 2) * 2);
+	let side = if b8s == 4 { 4 } else { 2 };
+	let (x0, y0) = if b8s == 4 { (0, 0) } else { (bx, by) };
+	(0..2).all(|list| {
+		let r = cur.ref_idx[list][first];
+		let refs_same = (0..b8s).all(|k| cur.ref_idx[list][if b8s == 4 { k } else { first }] == r);
+		// An unused list's vectors don't matter.
+		if !refs_same {
+			return false;
+		}
+		if r < 0 {
+			return true;
+		}
+		let mv = cur.mv[list][y0 * 4 + x0];
+		(0..side).all(|dy| (0..side).all(|dx| cur.mv[list][(y0 + dy) * 4 + x0 + dx] == mv))
+	})
 }

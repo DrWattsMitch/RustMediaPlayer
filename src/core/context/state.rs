@@ -67,6 +67,7 @@ pub enum CodecPrivate {
 	Ac3(Box<crate::codecs::ac3::Ac3DecoderState>),
 	Hevc(Box<crate::codecs::hevc::HevcDecoderState>),
 	Mpeg2(Box<crate::codecs::mpeg2::Mpeg2DecoderState>),
+	Image(Box<crate::codecs::image::ImageDecoderState>),
 	Pgs(Box<crate::codecs::subtitle::pgs::PgsDecoderState>),
 	Dvb(Box<crate::codecs::subtitle::dvb::DvbDecoderState>),
 	#[cfg(feature = "av1")]

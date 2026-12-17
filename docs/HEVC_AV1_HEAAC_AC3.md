@@ -65,7 +65,7 @@ and multi-layer extensions. These are rejected with an error.
 
 | File | Contents |
 |---|---|
-| `cabac.rs` | FFmpeg-style CABAC engine; recovers the byte position after `terminate` (PCM, tile/WPP substreams) |
+| `cabac.rs` | CABAC engine (H.264's `CABAC_BITS == 16` design, shared tables), multi-bin bypass decoding; recovers the byte position after `terminate` (PCM, tile/WPP substreams) |
 | `ps.rs`, `slice.rs` | parameter sets, tile layout and z-scan tables; slice headers and RPS |
 | `ctu.rs` | coding tree, residual coding, QP derivation, intra/inter reconstruction, deblocking bS |
 | `mvs.rs` | merge, AMVP, temporal MV prediction |
@@ -211,6 +211,73 @@ HEVC speed during this work, on a 1080p clip, single thread:
 | After adding SAO, IDCT and deblocking SIMD | about 1.5 s (1.7–1.8x FFmpeg) |
 | After the 16-bit IDCT, residual-add and intra SIMD, MC without bounds checks, and default-weight WP on the vector path | 1.7–2.2x FFmpeg on the clips above. On the 12.6 Mb/s clip: 5.27 → 4.20 s (1.9x → 1.5x FFmpeg). On the 4.7 Mb/s clip, instructions went from 4.73 G to 4.33 G (−8%). |
 
+### CABAC and residual coding (follow-up)
+
+The HEVC engine now matches the H.264 one (`docs/SIMD.md`, "H.264 entropy"):
+
+- **Decisions** (`hevc/cabac.rs`): one load from H.264's compile-time
+  `LPS_RANGE` table per bin, the MPS/LPS choice as a mask, the next state
+  from `MLPS_STATE[state ^ mask]`, and renormalisation as one shift by
+  `lzcnt(range) - 23`. The old engine reached its tables through a
+  `OnceLock` on every bin, branched on MPS/LPS and renormalised through a
+  table.
+- **Bypass runs in one step.** With the range fixed, `n` bypass bins are
+  `n` steps of restoring division of `low` by `range << 17`, so
+  `peek_bypass` gets the next 16 at once: `low` is widened to 64 bits
+  with the next two bytes loaded, and the division is a multiply by
+  `ceil(2^34 / range)` (exact for every dividend below 2^25, checked over
+  all ranges). `skip_bypass` consumes some of them and leaves the engine
+  exactly as that many single bins would, refill included. Sign bits,
+  last-position suffixes and `coeff_abs_level_remaining` (prefix and
+  suffix from one peek when they fit in 16 bins, which is nearly always)
+  use it.
+- **Residual coding** (`ctu.rs::residual`): scan orders, their inverses
+  and the per-scan-position `sigCtx` maps are compile-time tables (they
+  were `Vec`s behind a `OnceLock`, with linear searches for the last
+  position). `coded_sub_block_flag` uses a bordered grid, the greater1 /
+  greater2 flags fill a base-level array, the flat scaling factor is
+  folded into the scale, and the SPS/PPS are borrowed instead of cloned.
+- **Inverse DCT** (`simd.rs::idct_pass16`, all backends): the non-zero
+  row pairs of a strip are interleaved once, then outputs are produced two
+  at a time with their even and odd sums in registers; the old pass kept
+  32 accumulator pairs in memory. The pair tables are compile-time too.
+- **Availability** (`ctu.rs::available`): a left or above neighbour in the
+  same CTB is available without the z-scan lookup (FFmpeg's
+  `ctb_left_flag` shortcut). This is most of the calls (split, skip and
+  intra-mode contexts).
+
+Tests: a round trip of random context, bypass, multi-bit bypass,
+terminate and raw-byte (PCM / substream end) bins through the H.264
+encoder's `CabacWriter` (the arithmetic coder is the same), a bin-level
+check of `coeff_abs_level_remaining` for every Rice parameter and prefix
+length, the reciprocal table, and the scan tables against their
+definitions. Output is bit-exact with FFmpeg and with the previous build on
+every fixture and benchmark clip, at every thread count, and the damaged
+stream tests pass with overflow checks on.
+
+Single thread, decode to null, best of 9 interleaved runs, 2-vCPU Xeon @
+2.3 GHz (AVX-512, shared VM: ±5%), `target-cpu=native`. 1080p30, 90
+frames, x265 medium: `testsrc2` + noise at CRF 26 (12.8 Mb/s 8-bit,
+12.6 Mb/s 10-bit) and `mandelbrot` at CRF 20 (22.3 Mb/s). FFmpeg 6.1.1.
+
+| clip | before | now | FFmpeg | ratio before → now |
+|---|---|---|---|---|
+| testsrc2 8-bit | 2.99 s | **2.76 s** | 1.61 s | 1.86x → 1.71x |
+| testsrc2 10-bit | 3.02 s | **2.91 s** | 1.93 s | 1.57x → 1.51x |
+| mandelbrot 8-bit | 3.31 s | **2.94 s** | 1.87 s | 1.77x → 1.57x |
+
+Instructions (callgrind, first 5-6 frames, AVX2 build): −8.1%, −7.3% and
+−3.2%. Residual parsing and dequantisation alone (the residual function
+less the IDCT and residual add) went down 21%.
+
+The profile now says CABAC is not where most of the remaining gap is. On
+the 8-bit noise clip, skipping the inverse transform saves 21% of the
+decode time, and by instructions the inverse DCT is 20%, the in-loop
+filters 21% and inter prediction 18%, against about 10% for all
+context-coded bins. The next levers are a 256-bit inverse DCT (16 columns
+per vector, as FFmpeg's `ymm` IDCT does) with 16-bit output straight into
+the residual add, and the filter work listed below.
+
 ### What's left (HEVC)
 
 1. **Threading** is done (`docs/THREADING.md`). Frame threads are the
@@ -220,7 +287,9 @@ HEVC speed during this work, on a 1080p clip, single thread:
    - inter prediction (MV prediction + MC): about 38%
    - in-loop filters: about 22%, including the SAO band copy
    - residual parsing and reconstruction: about 19%, of which CABAC
-     decisions are about 7%
+     decisions are about 7% (before the CABAC and residual follow-up
+     above; on the 12.8 Mb/s clip, the inverse DCT is now the largest
+     single item)
    - bS computation: about 4.5%
    - chroma deblocking and 12-bit luma deblocking are still scalar
 3. **8-bit storage.** Storing 8-bit pictures as `u8` would halve the memory
@@ -235,8 +304,9 @@ HEVC speed during this work, on a 1080p clip, single thread:
 - E-AC-3 SPX, AHT and dependent substreams have no test samples: FFmpeg's
   encoder cannot produce them. They are ported line by line from FFmpeg
   but are unverified.
-- HEVC PCM blocks are implemented but untested: neither x265 nor Kvazaar
-  emits PCM.
+- HEVC PCM blocks are untested end to end: neither x265 nor Kvazaar
+  emits PCM. The engine's side (terminate, raw bytes, restart) is covered
+  by the CABAC round-trip test.
 - On Matroska, RMP drops the 256 priming samples of FFmpeg-encoded AC-3,
   as the container's codec delay says. The `ffmpeg` CLI keeps them. The
   decoded samples are identical after aligning for that offset.

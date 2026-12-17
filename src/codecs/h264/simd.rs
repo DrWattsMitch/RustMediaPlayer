@@ -24,12 +24,6 @@ impl<'a> Window<'a> {
 	fn row(&self, j: usize, i: usize) -> &'a [u8] {
 		&self.data[self.base + j * self.stride + i..]
 	}
-
-	/// 8 samples of row `j` from column `i`, widened.
-	#[inline(always)]
-	fn px(&self, j: usize, i: usize) -> I16x8 {
-		I16x8::load_u8(self.row(j, i))
-	}
 }
 
 /// Scratch for an edge-emulated window (at most 21 x 21 samples).
@@ -71,12 +65,6 @@ fn tap6(v: [I16x8; 6]) -> I16x8 {
 	v[0].add(v[5]).sub(v[1].add(v[4]).mul(five)).add(v[2].add(v[3]).mul(twenty))
 }
 
-/// Unrounded horizontal 6-tap of window row `j`, columns `c..c + 8`.
-#[inline(always)]
-fn h_tap(w: &Window, j: usize, c: usize) -> I16x8 {
-	tap6(std::array::from_fn(|k| w.px(j, c + k)))
-}
-
 /// `clip((v + 16) >> 5)` into the low 8 bytes.
 #[inline(always)]
 fn round5(v: I16x8) -> U8x16 {
@@ -112,40 +100,112 @@ multiversion! {
 	/// [`super::recon::mc_luma`] for `bw` in {4, 8, 16}.
 	#[allow(clippy::too_many_arguments)]
 	pub fn mc_luma(r: &Src<u8>, x: i32, y: i32, fx: i32, fy: i32, bw: usize, bh: usize, out: &mut [u8]) {
-		// Groups of 8 columns read 13 samples per row, so a 4-wide block
-		// still needs a 13-wide window.
-		let cols = bw.max(8) + 5;
-		let emu;
-		let w = window!(r, x - 2, y - 2, cols, bh + 5, emu);
-		luma_block(&w, fx, fy, bw, bh, out);
+		mc_luma_to(r, x, y, fx, fy, bw, bh, out, bw, false);
 	}
 }
 
-/// The body of [`mc_luma`] on a window whose (0, 0) is the block's
-/// (-2, -2).
+multiversion! {
+	/// Luma prediction of a `bw` x `bh` block (`bw` in {4, 8, 16}) written
+	/// to `out` with row stride `stride`, or averaged with what `out` holds
+	/// when `avg` (default bi-prediction, `(a + b + 1) >> 1`), as FFmpeg's
+	/// `put_`/`avg_h264_qpel` do: the prediction goes straight into the
+	/// picture with no intermediate buffer.
+	#[allow(clippy::too_many_arguments)]
+	pub fn mc_luma_to(
+		r: &Src<u8>,
+		x: i32,
+		y: i32,
+		fx: i32,
+		fy: i32,
+		bw: usize,
+		bh: usize,
+		out: &mut [u8],
+		stride: usize,
+		avg: bool,
+	) {
+		// Each group of 8 columns loads 16 samples per row (13 are used),
+		// so the window is 16 wide past the last group's start.
+		let cols = bw.max(8) + 8;
+		let emu;
+		let w = window!(r, x - 2, y - 2, cols, bh + 5, emu);
+		// One instance per fraction, so each inner loop is straight-line.
+		macro_rules! go {
+			($($fx:literal, $fy:literal);*) => {
+				match (fx, fy) {
+					$(($fx, $fy) => luma_block::<$fx, $fy>(&w, bw, bh, out, stride, avg),)*
+					_ => {}
+				}
+			};
+		}
+		go!(0, 0; 1, 0; 2, 0; 3, 0; 0, 1; 1, 1; 2, 1; 3, 1; 0, 2; 1, 2; 2, 2; 3, 2; 0, 3; 1, 3; 2, 3; 3, 3);
+	}
+}
+
+/// `n` samples (4, 8 or 16) from the start of `s`.
 #[inline(always)]
-fn luma_block(w: &Window, fx: i32, fy: i32, bw: usize, bh: usize, out: &mut [u8]) {
+fn load_n(s: &[u8], n: usize) -> U8x16 {
+	match n {
+		16 => U8x16::load(s),
+		8 => U8x16::load8(s),
+		_ => U8x16::load4(s),
+	}
+}
+
+/// Unrounded horizontal 6-tap of the 8 samples from byte 2 of `r` (a
+/// 16-byte row load whose byte 0 is the block column minus 2).
+#[inline(always)]
+fn h_tap16(r: U8x16) -> I16x8 {
+	tap6([
+		r.widen_lo(),
+		r.shift_down::<1>().widen_lo(),
+		r.shift_down::<2>().widen_lo(),
+		r.shift_down::<3>().widen_lo(),
+		r.shift_down::<4>().widen_lo(),
+		r.shift_down::<5>().widen_lo(),
+	])
+}
+
+/// The body of [`mc_luma_to`] for the fraction (`FX`, `FY`), on a window
+/// whose (0, 0) is the block's (-2, -2) and which is at least 16 samples
+/// wider than the last group of 8 columns starts.
+///
+/// Each window row is loaded once, as 16 bytes, and every tap reads it
+/// shifted (FFmpeg's `palignr`), rather than loading each of the six
+/// horizontal taps separately.
+#[inline(always)]
+fn luma_block<const FX: i32, const FY: i32>(
+	w: &Window,
+	bw: usize,
+	bh: usize,
+	out: &mut [u8],
+	stride: usize,
+	avg: bool,
+) {
 	let n = bw.min(8);
-	let need_t = matches!((fx, fy), (2, 1..=3) | (1 | 3, 2));
-	let need_v2 = matches!((fx, fy), (0, 1..=3) | (1, 1 | 3));
-	let need_v3 = matches!((fx, fy), (3, 1 | 3));
+	// Rows j..j+6 of the window slide down one row per output row: raw
+	// (`r`), as unrounded horizontal taps (`t`, for the centre `j`), and
+	// as columns c+2 / c+3 (`v2` / `v3`, for `h` / `m`).
+	let need_t = matches!((FX, FY), (2, 1..=3) | (1 | 3, 2));
+	let need_v2 = matches!((FX, FY), (0, 1..=3) | (1, 1..=3));
+	let need_v3 = matches!((FX, FY), (3, 1..=3));
+	let zero = [I16x8::splat(0); 6];
 	let mut c = 0;
 	while c < bw {
-		// Sliding windows over rows j..j+6: unrounded horizontal taps
-		// (for the centre), and raw columns c+2 / c+3 (for `h` / `m`).
-		let mut t: [I16x8; 6] =
-			if need_t { std::array::from_fn(|k| h_tap(w, k, c)) } else { [I16x8::splat(0); 6] };
-		let mut v2: [I16x8; 6] =
-			if need_v2 { std::array::from_fn(|k| w.px(k, c + 2)) } else { [I16x8::splat(0); 6] };
-		let mut v3: [I16x8; 6] =
-			if need_v3 { std::array::from_fn(|k| w.px(k, c + 3)) } else { [I16x8::splat(0); 6] };
+		let load = |k: usize| U8x16::load(w.row(k, c));
+		let mut r: [U8x16; 6] = std::array::from_fn(load);
+		let mut t = if need_t { r.map(h_tap16) } else { zero };
+		let mut v2 = if need_v2 { r.map(|v| v.shift_down::<2>().widen_lo()) } else { zero };
+		let mut v3 = if need_v3 { r.map(|v| v.shift_down::<3>().widen_lo()) } else { zero };
 		for j in 0..bh {
-			let g = |dx: usize, dy: usize| U8x16::load8(w.row(j + 2 + dy, c + 2 + dx));
-			let b = || if need_t { round5(t[2]) } else { round5(h_tap(w, j + 2, c)) };
-			let s = || if need_t { round5(t[3]) } else { round5(h_tap(w, j + 3, c)) };
+			let g = |dx: usize, dy: usize| match dx {
+				0 => r[2 + dy].shift_down::<2>(),
+				_ => r[2 + dy].shift_down::<3>(),
+			};
+			let b = || if need_t { round5(t[2]) } else { round5(h_tap16(r[2])) };
+			let s = || if need_t { round5(t[3]) } else { round5(h_tap16(r[3])) };
 			let h = || round5(tap6(v2));
 			let m = || round5(tap6(v3));
-			let v = match (fx, fy) {
+			let v = match (FX, FY) {
 				(0, 0) => g(0, 0),
 				(1, 0) => g(0, 0).avg(b()),
 				(2, 0) => b(),
@@ -156,32 +216,27 @@ fn luma_block(w: &Window, fx: i32, fy: i32, bw: usize, bh: usize, out: &mut [u8]
 				(2, 2) => centre(&t),
 				(2, 1) => b().avg(centre(&t)),
 				(2, 3) => centre(&t).avg(s()),
-				(1, 2) => {
-					let hh = round5(tap6(std::array::from_fn(|k| w.px(j + k, c + 2))));
-					hh.avg(centre(&t))
-				}
-				(3, 2) => {
-					let mm = round5(tap6(std::array::from_fn(|k| w.px(j + k, c + 3))));
-					centre(&t).avg(mm)
-				}
+				(1, 2) => h().avg(centre(&t)),
+				(3, 2) => centre(&t).avg(m()),
 				(1, 1) => b().avg(h()),
 				(3, 1) => b().avg(m()),
 				(1, 3) => h().avg(s()),
 				_ => m().avg(s()),
 			};
-			store_n(v, &mut out[j * bw + c..], n);
+			let o = &mut out[j * stride + c..];
+			let v = if avg { v.avg(load_n(o, n)) } else { v };
+			store_n(v, o, n);
 			if j + 1 < bh {
+				let nr = load(j + 6);
+				r = [r[1], r[2], r[3], r[4], r[5], nr];
 				if need_t {
-					t.copy_within(1.., 0);
-					t[5] = h_tap(w, j + 6, c);
+					t = [t[1], t[2], t[3], t[4], t[5], h_tap16(nr)];
 				}
 				if need_v2 {
-					v2.copy_within(1.., 0);
-					v2[5] = w.px(j + 6, c + 2);
+					v2 = [v2[1], v2[2], v2[3], v2[4], v2[5], nr.shift_down::<2>().widen_lo()];
 				}
 				if need_v3 {
-					v3.copy_within(1.., 0);
-					v3[5] = w.px(j + 6, c + 3);
+					v3 = [v3[1], v3[2], v3[3], v3[4], v3[5], nr.shift_down::<3>().widen_lo()];
 				}
 			}
 		}
@@ -193,24 +248,77 @@ multiversion! {
 	/// [`super::recon::mc_chroma`] for `bw` in {4, 8}.
 	#[allow(clippy::too_many_arguments)]
 	pub fn mc_chroma(r: &Src<u8>, x: i32, y: i32, fx: i32, fy: i32, bw: usize, bh: usize, out: &mut [u8]) {
-		// Each row reads 9 samples (8 lanes and their right neighbours).
+		mc_chroma_to(r, x, y, fx, fy, bw, bh, out, bw, false);
+	}
+}
+
+multiversion! {
+	/// Chroma prediction (`bw` in {4, 8}) into `out` with row stride
+	/// `stride`, averaged with its contents when `avg`; see [`mc_luma_to`].
+	#[allow(clippy::too_many_arguments)]
+	pub fn mc_chroma_to(
+		r: &Src<u8>,
+		x: i32,
+		y: i32,
+		fx: i32,
+		fy: i32,
+		bw: usize,
+		bh: usize,
+		out: &mut [u8],
+		stride: usize,
+		avg: bool,
+	) {
+		// Each row reads 9 samples (8 lanes and their right neighbours), as
+		// one 16-byte load.
 		let emu;
-		let w = window!(r, x, y, 9, bh + 1, emu);
+		let w = window!(r, x, y, if bw == 2 { 3 } else { 16 }, bh + 1, emu);
 		match bw {
-			8 => chroma_block::<8>(&w, fx, fy, bh, out),
-			_ => chroma_block::<4>(&w, fx, fy, bh, out),
+			8 => chroma_block::<8>(&w, fx, fy, bh, out, stride, avg),
+			4 => chroma_block::<4>(&w, fx, fy, bh, out, stride, avg),
+			_ => chroma_block2(&w, fx, fy, bh, out, stride, avg),
+		}
+	}
+}
+
+/// 2-wide chroma blocks (of 4-wide luma partitions), sample by sample:
+/// too narrow to be worth a vector.
+#[inline(always)]
+fn chroma_block2(w: &Window, fx: i32, fy: i32, bh: usize, out: &mut [u8], stride: usize, avg: bool) {
+	let (w00, w10, w01, w11) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
+	for j in 0..bh {
+		let (top, bot) = (w.row(j, 0), w.row(j + 1, 0));
+		for i in 0..2 {
+			let v = (w00 * i32::from(top[i])
+				+ w10 * i32::from(top[i + 1])
+				+ w01 * i32::from(bot[i])
+				+ w11 * i32::from(bot[i + 1])
+				+ 32) >> 6;
+			let o = &mut out[j * stride + i];
+			*o = if avg { ((v + i32::from(*o) + 1) >> 1) as u8 } else { v as u8 };
 		}
 	}
 }
 
 #[inline(always)]
-fn chroma_block<const BW: usize>(w: &Window, fx: i32, fy: i32, bh: usize, out: &mut [u8]) {
+fn chroma_block<const BW: usize>(
+	w: &Window,
+	fx: i32,
+	fy: i32,
+	bh: usize,
+	out: &mut [u8],
+	stride: usize,
+	avg: bool,
+) {
 	let k = |v: i32| I16x8::splat(v as i16);
 	let (w00, w10, w01, w11) =
 		(k((8 - fx) * (8 - fy)), k(fx * (8 - fy)), k((8 - fx) * fy), k(fx * fy));
-	let mut top = (w.px(0, 0), w.px(0, 1));
+	let row = |j: usize| {
+		let v = U8x16::load(w.row(j, 0));
+		(v.widen_lo(), v.shift_down::<1>().widen_lo())
+	};
+	let mut top = row(0);
 	for j in 0..bh {
-		let bot = (w.px(j + 1, 0), w.px(j + 1, 1));
+		let bot = row(j + 1);
 		let v = w00
 			.mul(top.0)
 			.add(w10.mul(top.1))
@@ -218,7 +326,10 @@ fn chroma_block<const BW: usize>(w: &Window, fx: i32, fy: i32, bh: usize, out: &
 			.add(w11.mul(bot.1))
 			.add(I16x8::splat(32))
 			.shr(6);
-		store_n(v.pack_u8(v), &mut out[j * BW..], BW);
+		let o = &mut out[j * stride..];
+		let v = v.pack_u8(v);
+		let v = if avg { v.avg(load_n(o, BW)) } else { v };
+		store_n(v, o, BW);
 		top = bot;
 	}
 }
@@ -339,23 +450,25 @@ pub fn weights_supported(wt: Weighting) -> bool {
 /// Filters 8 lines across one edge (8.7.2.3-4). `px` holds the samples
 /// `p3 p2 p1 p0 q0 q1 q2 q3` of each line, one line per lane; `bs` and
 /// `tc0` are per line. Returns the filtered samples.
-#[inline(always)]
-fn filter_lines(
-	px: [I16x8; 8],
-	bs: I16x8,
-	tc0: I16x8,
+macro_rules! filter_lines {
+	($(#[$attr:meta])* fn $name:ident($V:ident)) => {
+$(#[$attr])*
+fn $name(
+	px: [$V; 8],
+	bs: $V,
+	tc0: $V,
 	alpha: i16,
 	beta: i16,
 	chroma: bool,
-) -> [I16x8; 8] {
+) -> [$V; 8] {
 	let [p3, p2, p1, p0, q0, q1, q2, q3] = px;
-	let zero = I16x8::splat(0);
-	let one = I16x8::splat(1);
-	let two = I16x8::splat(2);
-	let four = I16x8::splat(4);
-	let alpha_v = I16x8::splat(alpha);
-	let beta_v = I16x8::splat(beta);
-	let max = I16x8::splat(255);
+	let zero = $V::splat(0);
+	let one = $V::splat(1);
+	let two = $V::splat(2);
+	let four = $V::splat(4);
+	let alpha_v = $V::splat(alpha);
+	let beta_v = $V::splat(beta);
+	let max = $V::splat(255);
 	let filter = bs
 		.gt(zero)
 		.and(p0.sub(q0).abs().lt(alpha_v))
@@ -366,7 +479,7 @@ fn filter_lines(
 	}
 	let strong_bs = bs.eq(four);
 	// Normal filter (bS < 4) delta, shared by luma and chroma.
-	let normal = |tc: I16x8| {
+	let normal = |tc: $V| {
 		let delta = q0.sub(p0).shl(2).add(p1.sub(q1)).add(four).shr(3).clamp(zero.sub(tc), tc);
 		(p0.add(delta).clamp(zero, max), q0.sub(delta).clamp(zero, max))
 	};
@@ -390,17 +503,17 @@ fn filter_lines(
 	let np1 = ap.select(np1, p1);
 	let nq1 = aq.select(nq1, q1);
 	// bS == 4.
-	let strong = p0.sub(q0).abs().lt(I16x8::splat((alpha >> 2) + 2));
+	let strong = p0.sub(q0).abs().lt($V::splat((alpha >> 2) + 2));
 	let sp = ap.and(strong);
 	let sq = aq.and(strong);
 	let pq0 = p0.add(q0);
 	let sp0 = p2.add(p1.shl(1)).add(pq0.shl(1)).add(q1).add(four).shr(3);
 	let sp1 = p2.add(p1).add(pq0).add(two).shr(2);
-	let sp2 = p3.shl(1).add(p2.mul(I16x8::splat(3))).add(p1).add(pq0).add(four).shr(3);
+	let sp2 = p3.shl(1).add(p2.mul($V::splat(3))).add(p1).add(pq0).add(four).shr(3);
 	let wp0 = p1.shl(1).add(p0).add(q1).add(two).shr(2);
 	let sq0 = q2.add(q1.shl(1)).add(pq0.shl(1)).add(p1).add(four).shr(3);
 	let sq1 = q2.add(q1).add(pq0).add(two).shr(2);
-	let sq2 = q3.shl(1).add(q2.mul(I16x8::splat(3))).add(q1).add(pq0).add(four).shr(3);
+	let sq2 = q3.shl(1).add(q2.mul($V::splat(3))).add(q1).add(pq0).add(four).shr(3);
 	let wq0 = q1.shl(1).add(q0).add(p1).add(two).shr(2);
 	let s_p0 = sp.select(sp0, wp0);
 	let s_p1 = sp.select(sp1, p1);
@@ -408,7 +521,7 @@ fn filter_lines(
 	let s_q0 = sq.select(sq0, wq0);
 	let s_q1 = sq.select(sq1, q1);
 	let s_q2 = sq.select(sq2, q2);
-	let pick = |s: I16x8, n: I16x8, orig: I16x8| filter.select(strong_bs.select(s, n), orig);
+	let pick = |s: $V, n: $V, orig: $V| filter.select(strong_bs.select(s, n), orig);
 	[
 		p3,
 		pick(s_p2, p2, p2),
@@ -419,6 +532,75 @@ fn filter_lines(
 		pick(s_q2, q2, q2),
 		q3,
 	]
+}
+	};
+}
+
+filter_lines! {
+	#[inline(always)]
+	fn filter_lines(I16x8)
+}
+
+/// 16-line luma edges with AVX2: the same filter as [`filter_lines`] on all
+/// 16 lines of a macroblock edge at once (FFmpeg filters a luma edge in one
+/// pass the same way).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod luma16 {
+	use super::super::recon::Dst;
+	use crate::avx2_kernel;
+	use crate::simd::avx2::{I16x16, transpose8x8x2};
+	use crate::simd::{I16x8, U8x16};
+
+	filter_lines! {
+		#[target_feature(enable = "avx2")]
+		#[inline]
+		fn filter_lines16(I16x16)
+	}
+
+	avx2_kernel! {
+		/// Filters the 16 lines of a luma edge at (x, y).
+		pub fn filter_luma16(
+			plane: &mut Dst<u8>,
+			x: usize,
+			y: usize,
+			vertical: bool,
+			bs: &[u8; 4],
+			tc0: &[i32; 4],
+			alpha: i32,
+			beta: i32
+		) {
+			let bs_v = I16x16::from_array(std::array::from_fn(|l| i16::from(bs[l / 4])));
+			let tc_v = I16x16::from_array(std::array::from_fn(|l| tc0[l / 4] as i16));
+			let (alpha, beta) = (alpha as i16, beta as i16);
+			if vertical {
+				// Rows l and l + 8 share a vector, so one pair of 8x8
+				// transposes turns the 16 rows into p3..q3 across 16 lines.
+				let (base, stride) = (plane.idx(x - 4, y), plane.stride);
+				let at = |l: usize| base + l * stride;
+				let rows: [I16x16; 8] = std::array::from_fn(|l| {
+					I16x16::from_halves(I16x8::load_u8(&plane.data[at(l)..]), I16x8::load_u8(&plane.data[at(l + 8)..]))
+				});
+				let out = filter_lines16(transpose8x8x2(rows), bs_v, tc_v, alpha, beta, false);
+				let back = transpose8x8x2(out);
+				for (l, r) in back.iter().enumerate() {
+					let (lo, hi) = (r.lo(), r.hi());
+					let a = at(l);
+					lo.pack_u8(lo).store8(&mut plane.data[a..]);
+					let a = at(l + 8);
+					hi.pack_u8(hi).store8(&mut plane.data[a..]);
+				}
+			} else {
+				let (base, stride) = (plane.idx(x, y - 4), plane.stride);
+				let at = |k: usize| base + k * stride;
+				let px: [I16x16; 8] = std::array::from_fn(|k| I16x16::widen(U8x16::load(&plane.data[at(k)..])));
+				let out = filter_lines16(px, bs_v, tc_v, alpha, beta, false);
+				for k in 1..7 {
+					let a = at(k);
+					out[k].pack_u8_16().store(&mut plane.data[a..]);
+				}
+			}
+		}
+	}
 }
 
 multiversion! {
@@ -437,6 +619,12 @@ multiversion! {
 		beta: i32,
 		chroma: bool,
 	) {
+		#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+		if len == 16 && !chroma {
+			if let Some(tok) = crate::simd::avx2() {
+				return luma16::filter_luma16(tok, plane, x, y, vertical, bs, tc0, alpha, beta);
+			}
+		}
 		let seg = len / 4;
 		for g in 0..len / 8 {
 			let line = |l: usize| (g * 8 + l) / seg;

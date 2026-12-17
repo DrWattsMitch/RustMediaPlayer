@@ -32,6 +32,13 @@ impl U8x16 {
 		Self(neon!(vdupq_n_u8(v)))
 	}
 
+	/// Lane `i` of the result is lane `i + N` of `self`, with zeros shifted
+	/// in at the top (`N` in 0..=15): a 16-byte load seen from `N` bytes on.
+	#[inline(always)]
+	pub fn shift_down<const N: i32>(self) -> Self {
+		Self(neon!(vextq_u8::<N>(self.0, vdupq_n_u8(0))))
+	}
+
 	/// Loads `s[..16]`.
 	#[inline(always)]
 	pub fn load(s: &[u8]) -> Self {

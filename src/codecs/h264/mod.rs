@@ -30,7 +30,7 @@
 // the same position, mirroring the equations of the specification.
 #![allow(clippy::needless_range_loop)]
 
-mod cabac;
+pub(crate) mod cabac;
 mod cavlc;
 pub(crate) mod consts;
 mod deblock;

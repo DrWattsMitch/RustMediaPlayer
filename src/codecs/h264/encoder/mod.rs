@@ -55,7 +55,7 @@
 //! `cavlc.c`, `cabac.c`; FFmpeg `libavcodec/libx264.c` (packetisation,
 //! `avcC`).
 
-pub(in crate::codecs::h264) mod cabac;
+pub(crate) mod cabac;
 mod lookahead;
 mod macroblock;
 mod me;

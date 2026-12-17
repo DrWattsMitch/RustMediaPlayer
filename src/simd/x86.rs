@@ -48,6 +48,13 @@ impl U8x16 {
 		Self(sse!(_mm_set1_epi8(v as i8)))
 	}
 
+	/// Lane `i` of the result is lane `i + N` of `self`, with zeros shifted
+	/// in at the top (`N` in 0..=15): a 16-byte load seen from `N` bytes on.
+	#[inline(always)]
+	pub fn shift_down<const N: i32>(self) -> Self {
+		Self(sse!(_mm_srli_si128::<N>(self.0)))
+	}
+
 	/// Loads `s[..16]`.
 	#[inline(always)]
 	pub fn load(s: &[u8]) -> Self {

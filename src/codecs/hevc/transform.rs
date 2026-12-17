@@ -158,10 +158,16 @@ pub fn idct_scalar(coeffs: &mut [i32], n: usize, max_x: usize, max_y: usize, bit
 
 /// DC-only inverse transform.
 pub fn idct_dc(coeffs: &mut [i32], n: usize, bit_depth: u32) {
-	let shift = 20 - bit_depth;
-	let v = clip16((coeffs[0] * 64 + 64) >> 7);
-	let v = clip16((v * 64 + (1 << (shift - 1))) >> shift);
+	let v = idct_dc_value(coeffs[0], bit_depth);
 	coeffs[..n * n].fill(v);
+}
+
+/// The residual every sample of a DC-only block gets from coefficient `dc`.
+#[inline]
+pub fn idct_dc_value(dc: i32, bit_depth: u32) -> i32 {
+	let shift = 20 - bit_depth;
+	let v = clip16((dc * 64 + 64) >> 7);
+	clip16((v * 64 + (1 << (shift - 1))) >> shift)
 }
 
 /// 4x4 inverse DST (intra luma 4x4).

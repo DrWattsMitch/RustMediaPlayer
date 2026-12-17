@@ -78,7 +78,7 @@ const CABAC_MASK: u32 = (1 << CABAC_BITS) - 1;
 /// `rangeTabLPS` indexed by `(codIRange & 0xC0) << 1 | state`, with
 /// `state = pStateIdx << 1 | valMPS`: one load per bin covers both the
 /// range quantisation and the context (FFmpeg `ff_h264_lps_range`).
-static LPS_RANGE: [u8; 512] = {
+pub(crate) static LPS_RANGE: [u8; 512] = {
 	let mut t = [0u8; 512];
 	let mut s = 0;
 	while s < 64 {
@@ -98,7 +98,7 @@ static LPS_RANGE: [u8; 512] = {
 /// `MLPS_STATE[128 + state]` after an MPS and `MLPS_STATE[127 - state]`
 /// (`128 + !state` in 8 bits) after an LPS, so the decoder picks the row
 /// with an XOR instead of a branch. Bit 0 of the index is the decoded bin.
-static MLPS_STATE: [u8; 256] = {
+pub(crate) static MLPS_STATE: [u8; 256] = {
 	let mut t = [0u8; 256];
 	let mut s = 0;
 	while s < 64 {

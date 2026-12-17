@@ -31,6 +31,14 @@ impl U8x16 {
 		Self([v; 16])
 	}
 
+	/// Lane `i` of the result is lane `i + N` of `self`, with zeros shifted
+	/// in at the top (`N` in 0..=15): a 16-byte load seen from `N` bytes on.
+	#[inline(always)]
+	pub fn shift_down<const N: i32>(self) -> Self {
+		let n = N as usize;
+		Self(lanes!(16, |i| if i + n < 16 { self.0[i + n] } else { 0 }))
+	}
+
 	#[inline(always)]
 	pub fn load(s: &[u8]) -> Self {
 		Self(lanes!(16, |i| s[..16][i]))

@@ -28,6 +28,10 @@ use crate::core::{
 	self, CodecPrivate, CodecState, DecodeOut, Frame, Keyframe, Packet, Parameters, Pixel,
 	PixelFormat, State, Time, VideoFrame, VideoState,
 };
+use std::collections::VecDeque;
+use std::sync::mpsc;
+
+use crate::codecs::threading::{WorkerPool, default_threads};
 use crate::message::{Message, Result};
 
 /// Sample layout of a decoded [`Image`].
@@ -195,6 +199,73 @@ impl ImageDecoder {
 	}
 }
 
+/// Frame threads for image streams (Motion JPEG): every picture is
+/// independent, so up to `threads` pictures are decoded at once on a
+/// worker pool and come out in packet order, `threads - 1` packets late
+/// (FFmpeg's frame threading for intra-only codecs). The first packet is
+/// decoded at once, so a single still image comes out without a flush.
+#[derive(Debug)]
+pub struct ImageDecoderState {
+	threads: usize,
+	pool: Option<std::sync::Arc<WorkerPool>>,
+	/// Pictures being decoded, oldest first, with their timestamps.
+	pending: VecDeque<(mpsc::Receiver<Result<Image>>, Option<Time>)>,
+	/// Packets decoded so far.
+	packets: u64,
+}
+
+impl ImageDecoderState {
+	pub fn new(threads: usize) -> Self {
+		Self { threads: threads.max(1), pool: None, pending: VecDeque::new(), packets: 0 }
+	}
+
+	/// Starts decoding `data`; returns the oldest pictures whose turn has
+	/// come (all of them when `threads` is 1).
+	fn decode(&mut self, data: Vec<u8>, pts: Option<Time>) -> Vec<(Result<Image>, Option<Time>)> {
+		self.packets += 1;
+		if self.threads <= 1 || (self.packets == 1 && self.pending.is_empty()) {
+			return vec![(decode(&data), pts)];
+		}
+		let threads = self.threads;
+		let pool = self.pool.get_or_insert_with(|| WorkerPool::new(threads, "image"));
+		let (tx, rx) = mpsc::sync_channel(1);
+		pool.submit(move || {
+			let _ = tx.send(decode(&data));
+		});
+		self.pending.push_back((rx, pts));
+		let mut out = Vec::new();
+		while self.pending.len() >= threads {
+			out.extend(self.take_oldest());
+		}
+		out
+	}
+
+	/// Waits for the oldest picture in flight.
+	fn take_oldest(&mut self) -> Option<(Result<Image>, Option<Time>)> {
+		let (rx, pts) = self.pending.pop_front()?;
+		// The job always sends unless it panicked, which aborts the process
+		// (`panic = "abort"`).
+		let result = rx.recv().unwrap_or(Err(Message::Codec("image: decoder thread failed")));
+		Some((result, pts))
+	}
+}
+
+impl Clone for ImageDecoderState {
+	/// A fresh decoder with the same thread count (pictures in flight stay
+	/// with the original).
+	fn clone(&self) -> Self {
+		Self::new(self.threads)
+	}
+}
+
+fn emit(video: &mut VideoState, image: Image, pts: Option<Time>) -> Frame {
+	video.width = image.width;
+	video.height = image.height;
+	video.pixel = image.format.pixel();
+	video.has_keyframe = true;
+	Frame::Video(image.to_frame(pts))
+}
+
 impl core::Decoder for ImageDecoder {
 	fn create_state(&self, parameters: &Parameters) -> State {
 		State::Video(VideoState {
@@ -210,7 +281,7 @@ impl core::Decoder for ImageDecoder {
 				dts: None,
 				last_pts: None,
 			},
-			private: CodecPrivate::None,
+			private: CodecPrivate::Image(Box::new(ImageDecoderState::new(default_threads()))),
 		})
 	}
 
@@ -218,16 +289,34 @@ impl core::Decoder for ImageDecoder {
 		let State::Video(video) = state else {
 			return Err(Message::Codec("image decoder requires a video state"));
 		};
-		let image = decode(&packet.data)?;
-		video.width = image.width;
-		video.height = image.height;
-		video.pixel = image.format.pixel();
-		video.has_keyframe = true;
-		Ok(DecodeOut { value: vec![Frame::Video(image.to_frame(packet.pts))] })
+		if !matches!(video.private, CodecPrivate::Image(_)) {
+			video.private = CodecPrivate::Image(Box::new(ImageDecoderState::new(default_threads())));
+		}
+		let CodecPrivate::Image(dec) = &mut video.private else {
+			return Err(Message::Codec("image decoder state missing"));
+		};
+		let done = dec.decode(packet.data, packet.pts);
+		let mut frames = Vec::with_capacity(done.len());
+		for (result, pts) in done {
+			frames.push(emit(video, result?, pts));
+		}
+		Ok(DecodeOut { value: frames })
 	}
 
-	fn flush(&self, _state: &mut State) -> Result<DecodeOut> {
-		Ok(DecodeOut { value: Vec::new() })
+	/// Returns the pictures still being decoded. One that failed is left
+	/// out (its error can no longer be tied to a packet).
+	fn flush(&self, state: &mut State) -> Result<DecodeOut> {
+		let State::Video(video) = state else { return Ok(DecodeOut { value: Vec::new() }) };
+		let mut done = Vec::new();
+		if let CodecPrivate::Image(dec) = &mut video.private {
+			while let Some(d) = dec.take_oldest() {
+				done.push(d);
+			}
+			dec.packets = 0;
+		}
+		let frames =
+			done.into_iter().filter_map(|(r, pts)| r.ok().map(|i| emit(video, i, pts))).collect();
+		Ok(DecodeOut { value: frames })
 	}
 }
 

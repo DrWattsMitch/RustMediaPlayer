@@ -1144,6 +1144,35 @@ fn mc_part(
 
 /// Fills macroblocks a damaged slice left undecoded with the co-located
 /// samples of `from` (or mid-grey without a reference).
+/// Copies the macroblocks marked in `done` from `src`, a frame of the same
+/// geometry, into `dst` (merging the work of slice threads). Each run of
+/// consecutive marked macroblocks in a row is copied as one span per
+/// sample row.
+pub fn copy_macroblocks(ctx: &PicCtx, dst: &mut Frame, src: &Frame, done: &[bool]) {
+	let (sx, sy) = ctx.seq.chroma_format.shift();
+	for (y, row) in done.chunks(ctx.mb_width).enumerate() {
+		let mut x = 0;
+		while x < row.len() {
+			if !row[x] {
+				x += 1;
+				continue;
+			}
+			let x0 = x;
+			while x < row.len() && row[x] {
+				x += 1;
+			}
+			for c in 0..3 {
+				let (w, h) = if c == 0 { (16, 16) } else { (16 >> sx, 16 >> sy) };
+				let len = (x - x0) * w;
+				for r in 0..h {
+					let at = ctx.row_addr(dst, c, y * h + r) + x0 * w;
+					dst.planes[c][at..at + len].copy_from_slice(&src.planes[c][at..at + len]);
+				}
+			}
+		}
+	}
+}
+
 pub fn conceal(ctx: &PicCtx, cur: &mut Frame, done: &[bool], from: Option<&Frame>) -> usize {
 	let (sx, sy) = ctx.seq.chroma_format.shift();
 	let mut count = 0;

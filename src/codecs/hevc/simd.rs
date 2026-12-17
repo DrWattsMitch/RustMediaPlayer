@@ -741,31 +741,38 @@ mod tests {
 /// `M[k][i] = DCT_MATRIX[k * 32 / n][i]` (zero past the matrix).
 type Pairs = [[[[i16; 8]; 16]; 8]; 2];
 
-fn pair_table(n: usize) -> &'static Pairs {
-	use std::sync::OnceLock;
-	static T: OnceLock<Vec<Pairs>> = OnceLock::new();
-	let all = T.get_or_init(|| {
-		use super::transform::DCT_MATRIX;
-		[8usize, 16, 32]
-			.iter()
-			.map(|&n| {
-				let step = 32 / n;
-				let m = |k: usize, i: usize| if k < n { DCT_MATRIX[k * step][i] as i16 } else { 0 };
-				let mut t = [[[[0i16; 8]; 16]; 8]; 2];
-				for (parity, tp) in t.iter_mut().enumerate() {
-					for (j, tj) in tp.iter_mut().enumerate() {
-						let k = parity + 4 * j;
-						for (i, v) in tj.iter_mut().enumerate().take(n / 2) {
-							let (a, b) = (m(k, i), m(k + 2, i));
-							*v = [a, b, a, b, a, b, a, b];
-						}
-					}
+/// [`Pairs`] for n = 8, 16 and 32, built at compile time.
+static PAIRS: [Pairs; 3] = {
+	use super::transform::DCT_MATRIX;
+	let mut all = [[[[[0i16; 8]; 16]; 8]; 2]; 3];
+	let mut s = 0;
+	while s < 3 {
+		let n = 8 << s;
+		let step = 32 / n;
+		let mut parity = 0;
+		while parity < 2 {
+			let mut j = 0;
+			while j < 8 {
+				let k = parity + 4 * j;
+				let mut i = 0;
+				while i < n / 2 {
+					let a = if k < n { DCT_MATRIX[k * step][i] as i16 } else { 0 };
+					let b = if k + 2 < n { DCT_MATRIX[(k + 2) * step][i] as i16 } else { 0 };
+					all[s][parity][j][i] = [a, b, a, b, a, b, a, b];
+					i += 1;
 				}
-				t
-			})
-			.collect()
-	});
-	&all[match n {
+				j += 1;
+			}
+			parity += 1;
+		}
+		s += 1;
+	}
+	all
+};
+
+#[inline(always)]
+fn pair_table(n: usize) -> &'static Pairs {
+	&PAIRS[match n {
 		8 => 0,
 		16 => 1,
 		_ => 2,
@@ -779,6 +786,11 @@ fn pair_table(n: usize) -> &'static Pairs {
 /// with `madd` on interleaved pairs of coefficient rows; the results are
 /// exact 32-bit sums, as in the scalar code, and the saturating pack is
 /// its clip to 16 bits.
+///
+/// The non-zero row pairs of a strip are interleaved once; outputs are then
+/// produced two at a time (`i`, `n - 1 - i` and `i + 1`, `n - 2 - i`) with
+/// their even and odd sums held in registers over all the pairs, so no
+/// accumulator goes through memory.
 #[inline(always)]
 fn idct_pass16(src: &[i16], dst: &mut [i16], n: usize, cols: usize, nz: usize, shift: u32) {
 	let t = pair_table(n);
@@ -788,35 +800,61 @@ fn idct_pass16(src: &[i16], dst: &mut [i16], n: usize, cols: usize, nz: usize, s
 	let z4 = I32x4::splat(0);
 	let mut x = 0;
 	while x < cols {
-		let mut e = [(z4, z4); 16];
-		let mut o = [(z4, z4); 16];
+		// Interleaved (row k, row k + 2) pairs with a non-zero coefficient,
+		// k = parity + 4j, and their j.
+		let mut zp = [[(zero, zero); 8]; 2];
+		let mut zj = [[0u8; 8]; 2];
+		let mut cnt = [0usize; 2];
 		for parity in 0..2 {
-			let acc = if parity == 0 { &mut e } else { &mut o };
 			let mut j = 0;
 			while parity + 4 * j < nz {
 				let k = parity + 4 * j;
 				let a = I16x8::load(&src[k * n + x..]);
 				let b = if k + 2 < nz { I16x8::load(&src[(k + 2) * n + x..]) } else { zero };
 				if a.or(b).any() {
-					let (lo, hi) = (a.zip_lo(b), a.zip_hi(b));
-					for (i, m) in t[parity][j].iter().enumerate().take(half) {
-						let m = I16x8::from_array(*m);
-						acc[i].0 = acc[i].0.add(lo.madd(m));
-						acc[i].1 = acc[i].1.add(hi.madd(m));
-					}
+					let c = cnt[parity];
+					zp[parity][c] = (a.zip_lo(b), a.zip_hi(b));
+					zj[parity][c] = j as u8;
+					cnt[parity] = c + 1;
 				}
 				j += 1;
 			}
 		}
-		for i in 0..half {
-			let (elo, ehi) = (e[i].0.add(add), e[i].1.add(add));
-			let (olo, ohi) = o[i];
-			elo.add(olo).shr(shift).pack_i16(ehi.add(ohi).shr(shift)).store(&mut dst[i * n + x..]);
-			elo
-				.sub(olo)
+		let (ze, zo) = (&zp[0][..cnt[0]], &zp[1][..cnt[1]]);
+		let (je, jo) = (&zj[0][..cnt[0]], &zj[1][..cnt[1]]);
+		let mut i = 0;
+		while i < half {
+			let (mut e0l, mut e0h, mut e1l, mut e1h) = (add, add, add, add);
+			for (&(lo, hi), &j) in ze.iter().zip(je) {
+				let row = &t[0][usize::from(j) & 7];
+				let (m0, m1) = (I16x8::from_array(row[i]), I16x8::from_array(row[i + 1]));
+				e0l = e0l.add(lo.madd(m0));
+				e0h = e0h.add(hi.madd(m0));
+				e1l = e1l.add(lo.madd(m1));
+				e1h = e1h.add(hi.madd(m1));
+			}
+			let (mut o0l, mut o0h, mut o1l, mut o1h) = (z4, z4, z4, z4);
+			for (&(lo, hi), &j) in zo.iter().zip(jo) {
+				let row = &t[1][usize::from(j) & 7];
+				let (m0, m1) = (I16x8::from_array(row[i]), I16x8::from_array(row[i + 1]));
+				o0l = o0l.add(lo.madd(m0));
+				o0h = o0h.add(hi.madd(m0));
+				o1l = o1l.add(lo.madd(m1));
+				o1h = o1h.add(hi.madd(m1));
+			}
+			e0l.add(o0l).shr(shift).pack_i16(e0h.add(o0h).shr(shift)).store(&mut dst[i * n + x..]);
+			e1l.add(o1l).shr(shift).pack_i16(e1h.add(o1h).shr(shift)).store(&mut dst[(i + 1) * n + x..]);
+			e0l
+				.sub(o0l)
 				.shr(shift)
-				.pack_i16(ehi.sub(ohi).shr(shift))
+				.pack_i16(e0h.sub(o0h).shr(shift))
 				.store(&mut dst[(n - 1 - i) * n + x..]);
+			e1l
+				.sub(o1l)
+				.shr(shift)
+				.pack_i16(e1h.sub(o1h).shr(shift))
+				.store(&mut dst[(n - 2 - i) * n + x..]);
+			i += 2;
 		}
 		x += 8;
 	}
@@ -866,6 +904,75 @@ multiversion! {
 					v.widen_lo().store(&mut coeffs[at..]);
 					v.widen_hi().store(&mut coeffs[at + 4..]);
 				}
+			}
+		}
+	}
+}
+
+multiversion! {
+	/// [`idct16`] followed by [`add_residual`], without the 32-bit residual
+	/// in between: the second pass's 16-bit output is transposed back and
+	/// added to the prediction directly, as FFmpeg's `idct_add` functions do.
+	/// The sums and clips are the same, so the samples are identical.
+	#[allow(clippy::too_many_arguments)]
+	pub fn idct16_add(
+		coeffs: &[i32],
+		n: usize,
+		max_x: usize,
+		max_y: usize,
+		bit_depth: u32,
+		a: &mut [i16],
+		b: &mut [i16],
+		dst: &mut [u16],
+		stride: usize,
+		at: usize,
+		max: i32,
+	) {
+		let cols = ((max_x + 8) & !7).min(n);
+		let nz = (max_y + 1).min(n);
+		for y in 0..nz {
+			let mut x = 0;
+			while x < cols {
+				let i = y * n + x;
+				let v = I32x4::load(&coeffs[i..]).pack_i16(I32x4::load(&coeffs[i + 4..]));
+				v.store(&mut a[i..]);
+				x += 8;
+			}
+		}
+		idct_pass16(a, b, n, cols, nz, 7);
+		transpose16(b, a, n, n, cols);
+		idct_pass16(a, b, n, n, (max_x + 1).min(n), 20 - bit_depth);
+		let (zero, maxv) = (I16x8::splat(0), I16x8::splat(max as i16));
+		let mut by = 0;
+		while by < n {
+			let mut bx = 0;
+			while bx < n {
+				let r: [I16x8; 8] = std::array::from_fn(|k| I16x8::load(&b[(by + k) * n + bx..]));
+				let t = crate::simd::transpose8x8(r);
+				// Row bx + k of the residual, columns by..by + 8.
+				for (k, v) in t.iter().enumerate() {
+					let row = &mut dst[at + (bx + k) * stride + by..];
+					I16x8::load_u16(row).saturating_add(*v).clamp(zero, maxv).store_u16(row);
+				}
+				bx += 8;
+			}
+			by += 8;
+		}
+	}
+}
+
+multiversion! {
+	/// Adds the residual `v` of a DC-only `n`x`n` block (`n >= 8`) to the
+	/// prediction at `at`, clipping to `0..=max`.
+	pub fn dc_add(dst: &mut [u16], stride: usize, at: usize, n: usize, v: i32, max: i32) {
+		let (zero, maxv, dc) = (I16x8::splat(0), I16x8::splat(max as i16), I16x8::splat(v as i16));
+		for y in 0..n {
+			let row = &mut dst[at + y * stride..];
+			let mut x = 0;
+			while x < n {
+				let px = &mut row[x..];
+				I16x8::load_u16(px).saturating_add(dc).clamp(zero, maxv).store_u16(px);
+				x += 8;
 			}
 		}
 	}

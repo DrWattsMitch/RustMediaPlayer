@@ -11,7 +11,7 @@ use super::mc;
 use super::picture::{
 	Frame, FrameRef, MvField, PF_BI, PF_INTRA, PF_L0, PF_L1, Plane, RefInfo, RefPic,
 };
-use super::ps::{Layout, Pps, Sps, diag_scan};
+use super::ps::{Layout, Pps, Sps};
 use super::slice::{SliceHeader, SliceType};
 use super::tables::*;
 use super::transform;
@@ -263,25 +263,92 @@ const SCAN_DIAG: usize = 0;
 const SCAN_HORIZ: usize = 1;
 const SCAN_VERT: usize = 2;
 
-struct Scans {
-	/// [scan][log2 size 2..5] positions as (x, y) for 4x4 sub-blocks and
-	/// within a sub-block.
-	sub4: [Vec<(u8, u8)>; 3],
-	cg: [[Vec<(u8, u8)>; 4]; 3],
+/// Scan orders built at compile time (6.5.3-6.5.5): positions within a
+/// 4x4 sub-block, sub-block positions within a transform block, and the
+/// inverse of each (raster position -> scan position).
+struct ScanTables {
+	/// [scan][n]: x | y << 4 of scan position `n` in a 4x4 sub-block.
+	sub: [[u8; 16]; 3],
+	/// [scan][y * 4 + x]: scan position.
+	sub_pos: [[u8; 16]; 3],
+	/// [scan][log2 size - 2][i]: x | y << 4 of sub-block `i` (1, 2, 4 or
+	/// 8 sub-blocks per side).
+	cg: [[[u8; 64]; 4]; 3],
+	/// [scan][log2 size - 2][y * 8 + x]: scan index of a sub-block.
+	cg_pos: [[[u8; 64]; 4]; 3],
+	/// [scan][SIG_CTX_MAP row][n]: sigCtx of scan position `n`.
+	sig_ctx: [[[u8; 16]; 5]; 3],
 }
 
-fn scans() -> &'static Scans {
-	static S: std::sync::OnceLock<Scans> = std::sync::OnceLock::new();
-	S.get_or_init(|| {
-		let horiz = |n: usize| (0..n * n).map(|i| ((i % n) as u8, (i / n) as u8)).collect::<Vec<_>>();
-		let vert = |n: usize| (0..n * n).map(|i| ((i / n) as u8, (i % n) as u8)).collect::<Vec<_>>();
-		let make = |f: &dyn Fn(usize) -> Vec<(u8, u8)>| [f(1), f(2), f(4), f(8)];
-		Scans {
-			sub4: [diag_scan(4), horiz(4), vert(4)],
-			cg: [make(&diag_scan), make(&horiz), make(&vert)],
+/// Scan position `i` of an `n`x`n` scan (`n` <= 8) as x | y << 4.
+const fn scan_xy(scan: usize, n: usize, i: usize) -> u8 {
+	let (x, y) = match scan {
+		SCAN_HORIZ => (i % n, i / n),
+		SCAN_VERT => (i / n, i % n),
+		_ => {
+			// Up-right diagonal (6.5.3).
+			let mut k = 0;
+			let mut found = (0, 0);
+			let (mut x, mut y) = (0i32, 0i32);
+			while k <= i {
+				while y >= 0 {
+					if x < n as i32 && y < n as i32 {
+						if k == i {
+							found = (x as usize, y as usize);
+						}
+						k += 1;
+					}
+					y -= 1;
+					x += 1;
+				}
+				y = x;
+				x = 0;
+			}
+			found
 		}
-	})
+	};
+	(x | y << 4) as u8
 }
+
+static SCAN_TABLES: ScanTables = {
+	let mut t = ScanTables {
+		sub: [[0; 16]; 3],
+		sub_pos: [[0; 16]; 3],
+		cg: [[[0; 64]; 4]; 3],
+		cg_pos: [[[0; 64]; 4]; 3],
+		sig_ctx: [[[0; 16]; 5]; 3],
+	};
+	let mut scan = 0;
+	while scan < 3 {
+		let mut i = 0;
+		while i < 16 {
+			let xy = scan_xy(scan, 4, i);
+			let (x, y) = ((xy & 15) as usize, (xy >> 4) as usize);
+			t.sub[scan][i] = xy;
+			t.sub_pos[scan][y * 4 + x] = i as u8;
+			let mut row = 0;
+			while row < 5 {
+				t.sig_ctx[scan][row][i] = SIG_CTX_MAP[row][y * 4 + x];
+				row += 1;
+			}
+			i += 1;
+		}
+		let mut l = 0;
+		while l < 4 {
+			let n = 1 << l;
+			let mut i = 0;
+			while i < n * n {
+				let xy = scan_xy(scan, n, i);
+				t.cg[scan][l][i] = xy;
+				t.cg_pos[scan][l][(xy >> 4) as usize * 8 + (xy & 15) as usize] = i as u8;
+				i += 1;
+			}
+			l += 1;
+		}
+		scan += 1;
+	}
+	t
+};
 
 /// Largest Rice parameter (only damaged streams come near it).
 const MAX_RICE: u32 = 24;
@@ -587,8 +654,22 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 	// -----------------------------------------------------------------
 
 	/// z-scan order block availability (6.4.1), luma coordinates.
+	///
+	/// A neighbour at or above-left of the current sample in the same CTB
+	/// (the left / above neighbours that CABAC context selection and
+	/// intra mode prediction ask about) is always available: z-scan order
+	/// is monotonic in x and in y, and a CTB lies in one slice and tile.
 	#[inline]
 	fn available(&self, xc: i32, yc: i32, xn: i32, yn: i32) -> bool {
+		let log2 = self.sps.log2_ctb_size;
+		if xn <= xc && yn <= yc && (xn | yn) >= 0 && ((xn ^ xc) | (yn ^ yc)) >> log2 == 0 {
+			return true;
+		}
+		self.available_general(xc, yc, xn, yn)
+	}
+
+	/// [`Self::available`] for any neighbour.
+	fn available_general(&self, xc: i32, yc: i32, xn: i32, yn: i32) -> bool {
 		let sps = &*self.sps;
 		if xn < 0 || yn < 0 || xn >= sps.width as i32 || yn >= sps.height as i32 {
 			return false;
@@ -1451,8 +1532,8 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 		pred_mode: u32,
 		res_scale: i32,
 	) {
-		let sps = self.sps.clone();
-		let pps = self.pps.clone();
+		let sps: &Sps = &self.sps;
+		let pps: &Pps = &self.pps;
 		let n = 1usize << log2;
 		let mut transform_skip = false;
 		if pps.transform_skip_enabled && !cu.bypass && log2 <= pps.log2_max_transform_skip_size {
@@ -1469,50 +1550,52 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 		let implicit_rdpcm =
 			cu.intra && sps.implicit_rdpcm && untransformed && (pred_mode == 10 || pred_mode == 26);
 		let rdpcm = explicit_rdpcm.or(implicit_rdpcm.then_some(pred_mode == 26));
-		// Last significant coefficient position.
+		let cabac = &mut self.cabac;
+
+		// Last significant coefficient position: both prefixes, then both
+		// suffixes.
 		let (ctx_off, ctx_shift) =
 			if c == 0 { (3 * (log2 - 2) + ((log2 - 1) >> 2), (log2 + 1) >> 2) } else { (15, log2 - 2) };
 		let max = (log2 << 1) - 1;
-		let prefix = |cab: &mut Cabac, base: usize| {
-			let mut i = 0;
-			while i < max && cab.decode(base + ((i >> ctx_shift) + ctx_off) as usize) {
-				i += 1;
-			}
-			i
-		};
-		let px = prefix(&mut self.cabac, LAST_SIGNIFICANT_COEFF_X_PREFIX);
-		let py = prefix(&mut self.cabac, LAST_SIGNIFICANT_COEFF_Y_PREFIX);
-		let suffix = |cab: &mut Cabac, p: u32| -> u32 {
+		let mut px = 0;
+		while px < max
+			&& cabac.decode(LAST_SIGNIFICANT_COEFF_X_PREFIX + ((px >> ctx_shift) + ctx_off) as usize)
+		{
+			px += 1;
+		}
+		let mut py = 0;
+		while py < max
+			&& cabac.decode(LAST_SIGNIFICANT_COEFF_Y_PREFIX + ((py >> ctx_shift) + ctx_off) as usize)
+		{
+			py += 1;
+		}
+		let mut suffix = |p: u32| -> usize {
 			if p > 3 {
 				let len = (p >> 1) - 1;
-				let s = cab.bypass_bits(len);
-				(1 << ((p >> 1) - 1)) * (2 + (p & 1)) + s
+				(((2 + (p & 1)) << len) + cabac.bypass_bits(len)) as usize
 			} else {
-				p
+				p as usize
 			}
 		};
-		let mut last_x = suffix(&mut self.cabac, px) as usize;
-		let mut last_y = suffix(&mut self.cabac, py) as usize;
+		let mut last_x = suffix(px);
+		let mut last_y = suffix(py);
 		if scan_idx == SCAN_VERT {
 			std::mem::swap(&mut last_x, &mut last_y);
 		}
-		let scans = scans();
-		let sub = &scans.sub4[scan_idx];
-		let cg_scan = &scans.cg[scan_idx][(log2 - 2) as usize];
-		let cgs = n >> 2;
-		// Index of the last sub-block and position.
-		let last_cg = cg_scan
-			.iter()
-			.position(|&(x, y)| usize::from(x) == last_x >> 2 && usize::from(y) == last_y >> 2)
-			.unwrap_or(0);
-		let last_pos = sub
-			.iter()
-			.position(|&(x, y)| usize::from(x) == last_x & 3 && usize::from(y) == last_y & 3)
-			.unwrap_or(0);
+		let tabs = &SCAN_TABLES;
+		let scan_idx = scan_idx.min(2);
+		let sub = &tabs.sub[scan_idx];
+		let size_idx = (log2 - 2) as usize & 3;
+		let cg_scan = &tabs.cg[scan_idx][size_idx];
+		let last_cg =
+			usize::from(tabs.cg_pos[scan_idx][size_idx][((last_y >> 2) & 7) * 8 + ((last_x >> 2) & 7)]);
+		let last_pos = usize::from(tabs.sub_pos[scan_idx][((last_y & 3) << 2) | (last_x & 3)]);
 
 		let coeffs = &mut self.coeffs;
 		coeffs[..n * n].fill(0);
-		let mut csbf = [0u8; 64];
+		// coded_sub_block_flag per sub-block, with a zero border to the right
+		// and below (9 x 9).
+		let mut csbf = [0u8; 9 * 9];
 		let mut greater1_ctx_prev_zero = false; // greater1Ctx == 0 at the end of the previous sub-block
 		let mut first_subblock = true;
 		let mut max_x = 0usize;
@@ -1544,6 +1627,8 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 			});
 			(scale, shift, 1i64 << (shift - 1), matrix)
 		};
+		// Flat scaling (m = 16) folded into the scale.
+		let scale_flat = scale * 16;
 
 		// No sign hiding for lossless or residual DPCM blocks.
 		let sign_hiding_allowed = pps.sign_data_hiding
@@ -1556,30 +1641,27 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 			(sps.transform_skip_context && untransformed).then_some(if c == 0 { 42 } else { 16 });
 		// Persistent Rice adaptation: the statistic of this block's class.
 		let persistent_rice = sps.persistent_rice_adaptation;
+		let rice_cap = if persistent_rice { MAX_RICE } else { 4 };
 		let sb_type = 2 * usize::from(c == 0) + usize::from(untransformed);
-		let cabac = &mut self.cabac;
+		let chroma_off = if c > 0 { 27 } else { 0 };
+		let gt1_base = COEFF_ABS_LEVEL_GREATER1_FLAG + if c > 0 { 16 } else { 0 };
+		let gt2_base = COEFF_ABS_LEVEL_GREATER2_FLAG + if c > 0 { 4 } else { 0 };
+		let csbf_base = SIGNIFICANT_COEFF_GROUP_FLAG + if c > 0 { 2 } else { 0 };
 		for i in (0..=last_cg).rev() {
-			let (xs, ys) = (usize::from(cg_scan[i].0), usize::from(cg_scan[i].1));
-			// Coded sub-block flag.
+			let (xs, ys) = (usize::from(cg_scan[i] & 15), usize::from(cg_scan[i] >> 4));
+			let at = ys * 9 + xs;
+			// coded_sub_block_flag of the right and lower neighbours.
+			let right = csbf[at + 1];
+			let below = csbf[at + 9];
+			let prev_csbf = right | below << 1;
 			let mut infer_dc = false;
 			let coded = if i < last_cg && i > 0 {
-				let mut csbf_ctx = 0;
-				if xs + 1 < cgs {
-					csbf_ctx += csbf[ys * 8 + xs + 1];
-				}
-				if ys + 1 < cgs {
-					csbf_ctx += csbf[(ys + 1) * 8 + xs];
-				}
-				let inc = usize::from(csbf_ctx.min(1)) + if c > 0 { 2 } else { 0 };
-				let f = cabac.decode(SIGNIFICANT_COEFF_GROUP_FLAG + inc);
 				infer_dc = true;
-				f
+				cabac.decode(csbf_base + usize::from((right | below) != 0))
 			} else {
 				true
 			};
-			csbf[ys * 8 + xs] = u8::from(coded);
-			let prev_csbf = (if xs + 1 < cgs { csbf[ys * 8 + xs + 1] } else { 0 })
-				| (if ys + 1 < cgs { csbf[(ys + 1) * 8 + xs] } else { 0 }) << 1;
+			csbf[at] = u8::from(coded);
 			// Significant coefficients, in reverse scan order.
 			let mut sig_pos = [0u8; 16];
 			let mut nsig = 0usize;
@@ -1591,14 +1673,13 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 				15
 			};
 			if coded {
-				// sigCtx (9.3.4.2.5) as a per-position map plus an offset
-				// for the whole sub-block (FFmpeg's ctx_idx_map); chroma
-				// offsets include its 27 luma contexts.
-				let chroma_off = if c > 0 { 27 } else { 0 };
-				let (map, off) = if let Some(ctx) = single_sig_ctx {
-					(&SIG_CTX_MAP[4], ctx - 2 + chroma_off)
+				// sigCtx (9.3.4.2.5) as a per-scan-position map plus an
+				// offset for the whole sub-block (FFmpeg's ctx_idx_map);
+				// chroma offsets include its 27 luma contexts.
+				let (row, off) = if let Some(ctx) = single_sig_ctx {
+					(4, ctx - 2 + chroma_off)
 				} else if log2 == 2 {
-					(&SIG_CTX_MAP[0], chroma_off)
+					(0, chroma_off)
 				} else {
 					let off = if c == 0 {
 						(if xs > 0 || ys > 0 { 3 } else { 0 })
@@ -1606,27 +1687,27 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 					} else {
 						27 + if log2 == 3 { 9 } else { 12 }
 					};
-					(&SIG_CTX_MAP[1 + usize::from(prev_csbf)], off)
+					(1 + usize::from(prev_csbf), off)
 				};
-				let mut n_pos = start;
-				while n_pos > 0 {
-					let p = n_pos as usize;
-					let (xp, yp) = (usize::from(sub[p].0), usize::from(sub[p].1));
-					let inc = usize::from(map[(yp << 2) + xp]) + off;
-					if cabac.decode(SIGNIFICANT_COEFF_FLAG + inc) {
-						sig_pos[nsig] = p as u8;
+				let ctx_map = &tabs.sig_ctx[scan_idx][row];
+				let sig_base = SIGNIFICANT_COEFF_FLAG + off;
+				let mut p = start;
+				while p > 0 {
+					let pu = p as usize & 15;
+					if cabac.decode(sig_base + usize::from(ctx_map[pu])) {
+						sig_pos[nsig] = pu as u8;
 						nsig += 1;
 					}
-					n_pos -= 1;
+					p -= 1;
 				}
-				if n_pos == 0 {
+				if p == 0 {
 					if infer_dc && nsig == 0 {
 						sig_pos[nsig] = 0;
 						nsig += 1;
 					} else {
 						// The DC position: 0 in the first sub-block, else 2.
 						let inc = if single_sig_ctx.is_some() || log2 == 2 {
-							usize::from(map[0]) + off
+							usize::from(ctx_map[0]) + off
 						} else if i == 0 {
 							chroma_off
 						} else {
@@ -1642,83 +1723,90 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 			if nsig == 0 {
 				continue;
 			}
-			// Levels.
+			// coeff_abs_level_greater1_flag for the first eight, then one
+			// greater2 flag for the first coefficient above 1.
 			let mut ctx_set = if i == 0 || c > 0 { 0 } else { 2 };
 			if !first_subblock && greater1_ctx_prev_zero {
 				ctx_set += 1;
 			}
 			first_subblock = false;
+			let g1_ctx = gt1_base + ctx_set * 4;
 			let mut greater1_ctx = 1usize;
-			let mut gt1 = [false; 16];
-			let mut first_g1: Option<usize> = None;
-			for m in 0..nsig.min(8) {
-				let inc = ctx_set * 4 + greater1_ctx + if c > 0 { 16 } else { 0 };
-				let f = cabac.decode(COEFF_ABS_LEVEL_GREATER1_FLAG + inc);
-				gt1[m] = f;
-				if f {
+			// Base level (1 + greater1 + greater2) of the first eight.
+			let mut base = [1u8; 16];
+			let mut first_g1 = 16usize;
+			for (m, b) in base.iter_mut().enumerate().take(nsig.min(8)) {
+				if cabac.decode(g1_ctx + greater1_ctx) {
+					*b = 2;
 					greater1_ctx = 0;
-					if first_g1.is_none() {
-						first_g1 = Some(m);
+					if first_g1 == 16 {
+						first_g1 = m;
 					}
 				} else if greater1_ctx > 0 && greater1_ctx < 3 {
 					greater1_ctx += 1;
 				}
 			}
 			greater1_ctx_prev_zero = greater1_ctx == 0;
-			let mut gt2 = false;
-			if first_g1.is_some() {
-				gt2 = cabac.decode(COEFF_ABS_LEVEL_GREATER2_FLAG + ctx_set + if c > 0 { 4 } else { 0 });
+			if first_g1 < 16 && cabac.decode(gt2_base + ctx_set) {
+				base[first_g1] = 3;
 			}
 			let first_nz = sig_pos[nsig - 1];
 			let last_nz = sig_pos[0];
-			let sign_hidden = sign_hiding_allowed && (last_nz as i32 - first_nz as i32) >= 4;
-			let nsigns = if sign_hidden { nsig - 1 } else { nsig };
-			let signs =
-				cabac.bypass_bits(nsigns as u32) << (32 - nsigns as u32).min(31) << u32::from(nsigns == 0);
-			let mut signs = if nsigns == 0 { 0 } else { signs };
+			let sign_hidden = sign_hiding_allowed && i32::from(last_nz) - i32::from(first_nz) >= 4;
+			let nsigns = (nsig - usize::from(sign_hidden)) as u32;
+			// Signs MSB-first at the top of the word, in coefficient order.
+			let mut signs = cabac.bypass_bits(nsigns).wrapping_shl(32 - nsigns);
+			if nsigns == 0 {
+				signs = 0;
+			}
 			let mut rice = if persistent_rice { u32::from(cabac.ctx.stat_coeff[sb_type] / 4) } else { 0 };
 			// StatCoeff is updated from the sub-block's first remainder.
 			let mut stat_pending = persistent_rice;
-			let mut remaining = |cabac: &mut Cabac, rice: &mut u32, base: i64| -> i64 {
-				let rem = coeff_abs_level_remaining(cabac, *rice);
-				let l = base + i64::from(rem);
-				if l > 3 * (1i64 << *rice) {
-					// Uncapped with persistent Rice adaptation (HM, FFmpeg);
-					// bounded anyway so damaged streams keep shifts in range.
-					*rice = if persistent_rice { (*rice + 1).min(MAX_RICE) } else { (*rice + 1).min(4) };
-				}
-				if stat_pending {
-					let st = &mut cabac.ctx.stat_coeff[sb_type];
-					let init = u32::from(*st / 4).min(32);
-					if u64::from(rem) >= 3u64 << init {
-						*st = st.saturating_add(1);
-					} else if 2 * u64::from(rem) < 1u64 << init && *st > 0 {
-						*st -= 1;
-					}
-					stat_pending = false;
-				}
-				l
-			};
 			let mut sum_abs = 0i64;
+			let (bx, by) = (xs << 2, ys << 2);
 			for m in 0..nsig {
-				let mut level: i64 = if m < 8 {
-					let base = 1 + i64::from(gt1[m]) + i64::from(Some(m) == first_g1 && gt2);
-					let threshold = if Some(m) == first_g1 { 3 } else { 2 };
-					if base == threshold { remaining(cabac, &mut rice, base) } else { base }
+				let b = i64::from(base[m]);
+				// A remainder follows when the flags were all set: base 3
+				// for the first greater1 coefficient, 2 for the other seven,
+				// and any level after the eighth.
+				let threshold = if m >= 8 {
+					1
+				} else if m == first_g1 {
+					3
 				} else {
-					remaining(cabac, &mut rice, 1)
+					2
 				};
-				let p = usize::from(sig_pos[m]);
+				let mut level = b;
+				if b == threshold {
+					let rem = cabac.coeff_abs_level_remaining(rice);
+					level = b + i64::from(rem);
+					if level > 3i64 << rice {
+						// Uncapped with persistent Rice adaptation (HM, FFmpeg);
+						// bounded anyway so damaged streams keep shifts in range.
+						rice = (rice + 1).min(rice_cap);
+					}
+					if stat_pending {
+						let st = &mut cabac.ctx.stat_coeff[sb_type];
+						let init = u32::from(*st / 4).min(32);
+						if u64::from(rem) >= 3u64 << init {
+							*st = st.saturating_add(1);
+						} else if 2 * u64::from(rem) < 1u64 << init && *st > 0 {
+							*st -= 1;
+						}
+						stat_pending = false;
+					}
+				}
+				let p = sig_pos[m];
 				if sign_hidden {
 					sum_abs += level;
-					if p == usize::from(first_nz) {
+					if p == first_nz {
 						if sum_abs & 1 != 0 {
 							level = -level;
 						}
-					} else if signs & 0x8000_0000 != 0 {
-						level = -level;
-						signs <<= 1;
 					} else {
+						if signs & 0x8000_0000 != 0 {
+							level = -level;
+						}
 						signs <<= 1;
 					}
 				} else {
@@ -1727,17 +1815,19 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 					}
 					signs <<= 1;
 				}
-				let (xc, yc) = ((xs << 2) + usize::from(sub[p].0), (ys << 2) + usize::from(sub[p].1));
+				let xy = sub[usize::from(p) & 15];
+				let (xc, yc) = (bx + usize::from(xy & 15), by + usize::from(xy >> 4));
 				// TransCoeffLevel must fit in 16 bits (§7.4.9.11); damaged
 				// streams can exceed that. The lossless path keeps the low
 				// 16 bits, as FFmpeg's int16_t coefficients do.
 				let v = if cu.bypass {
 					i64::from(level as i16)
 				} else {
-					let m_scale = match matrix {
+					let scaled = match matrix {
+						None => level * scale_flat,
 						Some((mat, dc)) => {
-							if xc == 0 && yc == 0 && log2 >= 4 {
-								i64::from(dc)
+							let m_scale = if xc == 0 && yc == 0 && log2 >= 4 {
+								dc
 							} else {
 								let pos = match log2 {
 									2 => (yc << 2) + xc,
@@ -1745,21 +1835,57 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 									4 => ((yc >> 1) << 3) + (xc >> 1),
 									_ => ((yc >> 2) << 3) + (xc >> 2),
 								};
-								i64::from(mat[pos])
-							}
+								mat[pos & 63]
+							};
+							level * scale * i64::from(m_scale)
 						}
-						None => 16,
 					};
-					((level * scale * m_scale + add) >> shift).clamp(-32768, 32767)
+					((scaled + add) >> shift).clamp(-32768, 32767)
 				};
-				coeffs[yc * n + xc] = v as i32;
+				coeffs[(yc * n + xc) & 1023] = v as i32;
 				max_x = max_x.max(xc);
 				max_y = max_y.max(yc);
 			}
 		}
+		let transform_skip_rotation = sps.transform_skip_rotation;
+		let cross_component = pps.cross_component_prediction;
+
+		// The common case, an 8x8 or larger DCT block whose residual goes
+		// straight into the picture: transform and add in one step.
+		if !untransformed
+			&& n >= 8
+			&& res_scale == 0
+			&& !(c == 0 && cross_component)
+			&& crate::simd::enabled()
+		{
+			let max_v = (1i32 << bit_depth) - 1;
+			let plane = &mut self.pic.planes[c];
+			let at = plane.idx(x0 as isize, y0 as isize);
+			let s = plane.stride;
+			if (max_x | max_y) == 0 {
+				let v = transform::idct_dc_value(coeffs[0], bit_depth);
+				super::simd::dc_add(&mut plane.data, s, at, n, v, max_v);
+			} else {
+				let (a, b) = self.tr16.split_at_mut(32 * 32);
+				super::simd::idct16_add(
+					&coeffs[..],
+					n,
+					max_x,
+					max_y,
+					bit_depth,
+					a,
+					b,
+					&mut plane.data,
+					s,
+					at,
+					max_v,
+				);
+			}
+			return;
+		}
 
 		// Inverse transform.
-		if untransformed && sps.transform_skip_rotation && n == 4 && cu.intra {
+		if untransformed && transform_skip_rotation && n == 4 && cu.intra {
 			// Rotated by 180 degrees (range extensions; HM rotates lossless
 			// blocks too).
 			coeffs[..16].reverse();
@@ -1785,7 +1911,7 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 		if let Some(vertical) = rdpcm {
 			transform::rdpcm(&mut coeffs[..], n, vertical);
 		}
-		if c == 0 && pps.cross_component_prediction {
+		if c == 0 && cross_component {
 			self.res_y[..n * n].copy_from_slice(&coeffs[..n * n]);
 		} else if res_scale != 0 {
 			for (d, &y) in coeffs[..n * n].iter_mut().zip(&self.res_y[..n * n]) {
@@ -2134,25 +2260,6 @@ fn tile_col_start(layout: &Layout, cx: usize) -> usize {
 	layout.col_bd.iter().rev().map(|&b| b as usize).find(|&b| b <= cx).unwrap_or(0)
 }
 
-/// `coeff_abs_level_remaining` binarisation (9.3.3.11).
-fn coeff_abs_level_remaining(c: &mut Cabac, rice: u32) -> u32 {
-	let mut prefix = 0u32;
-	while prefix < 32 && c.bypass() {
-		prefix += 1;
-	}
-	if prefix < 3 {
-		(prefix << rice) + c.bypass_bits(rice)
-	} else {
-		let k = (prefix - 3 + rice).min(31);
-		let suffix = if k > 16 {
-			(c.bypass_bits(16) << (k - 16)) | c.bypass_bits(k - 16)
-		} else {
-			c.bypass_bits(k)
-		};
-		(((1u32 << (prefix - 3).min(31)) + 3 - 1) << rice).wrapping_add(suffix)
-	}
-}
-
 /// Motion-based bS: 1 when the blocks use different reference pictures or
 /// a different number of MVs, or MVs differ by one integer sample or more.
 pub fn motion_differs(q: &MvField, qr: &RefInfo, p: &MvField, pr: &RefInfo) -> bool {
@@ -2178,5 +2285,38 @@ pub fn motion_differs(q: &MvField, qr: &RefInfo, p: &MvField, pr: &RefInfo) -> b
 		if poc(q, qr, lq) == poc(p, pr, lp) { far(q.mv[lq], p.mv[lp]) } else { true }
 	} else {
 		true
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::codecs::hevc::ps::diag_scan;
+
+	/// The compile-time scan tables match the scan definitions (6.5.3-6.5.5)
+	/// and their inverses.
+	#[test]
+	fn scan_tables_match_definitions() {
+		let t = &SCAN_TABLES;
+		for (l, n) in [1usize, 2, 4, 8].into_iter().enumerate() {
+			let horiz: Vec<(u8, u8)> = (0..n * n).map(|i| ((i % n) as u8, (i / n) as u8)).collect();
+			let vert: Vec<(u8, u8)> = (0..n * n).map(|i| ((i / n) as u8, (i % n) as u8)).collect();
+			for (scan, want) in [(SCAN_DIAG, diag_scan(n)), (SCAN_HORIZ, horiz), (SCAN_VERT, vert)] {
+				for (i, &(x, y)) in want.iter().enumerate() {
+					assert_eq!(t.cg[scan][l][i], x | y << 4, "scan {scan} n {n} i {i}");
+					assert_eq!(usize::from(t.cg_pos[scan][l][usize::from(y) * 8 + usize::from(x)]), i);
+					if n == 4 {
+						assert_eq!(t.sub[scan][i], x | y << 4);
+						assert_eq!(usize::from(t.sub_pos[scan][usize::from(y) * 4 + usize::from(x)]), i);
+						for row in 0..5 {
+							assert_eq!(
+								t.sig_ctx[scan][row][i],
+								SIG_CTX_MAP[row][usize::from(y) * 4 + usize::from(x)]
+							);
+						}
+					}
+				}
+			}
+		}
 	}
 }

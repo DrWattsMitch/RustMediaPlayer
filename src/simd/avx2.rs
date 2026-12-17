@@ -291,6 +291,12 @@ impl I16x16 {
 
 	#[target_feature(enable = "avx2")]
 	#[inline]
+	pub fn eq(self, o: Self) -> Self {
+		Self(_mm256_cmpeq_epi16(self.0, o.0))
+	}
+
+	#[target_feature(enable = "avx2")]
+	#[inline]
 	pub fn and(self, o: Self) -> Self {
 		Self(_mm256_and_si256(self.0, o.0))
 	}
