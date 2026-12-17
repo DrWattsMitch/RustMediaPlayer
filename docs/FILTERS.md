@@ -253,5 +253,5 @@ reconfigures if the input size or format changes.
   overlay with an alpha logo, also byte for byte; crop's buffer sharing; an
   EBU Tech 3341-style gating case; loudnorm against FFmpeg's result on the
   same programme.
-- `tests/cli.rs`: filters from the command line into H.264/AAC and Y4M,
+- `crates/rmp-cli/tests/cli.rs`: filters from the command line into H.264/AAC and Y4M,
   the overlay's second `-i` through `-filter_complex`, and option errors.

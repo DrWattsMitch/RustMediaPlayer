@@ -197,7 +197,7 @@ FLAC lossless, and fixed the same issue for 24-bit FLAC → FLAC.
 - `tests/codecs/alac_decoder_test.rs`: MD5 of FFmpeg's PCM for 16-bit
   mono/stereo, 24-bit stereo and 5.1 (channel order, extra bits), and
   verbatim frames, from both MP4 and Matroska; damaged packets.
-- `tests/cli.rs` `vp8_alac_and_text_subtitles_convert`: VP8 → H.264 MP4,
+- `crates/rmp-cli/tests/cli.rs` `vp8_alac_and_text_subtitles_convert`: VP8 → H.264 MP4,
   lossless ALAC → FLAC (16 and 24-bit), ALAC MP4 → Matroska → MP4, and
   SRT → VTT → SRT / ASS → ASS file conversions.
 

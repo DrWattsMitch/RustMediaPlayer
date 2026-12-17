@@ -45,6 +45,47 @@ fn taps16<const T: usize>(v: &[I16x16; 8], c: &[I16x16; 4], shift: u32, wrap: bo
 	lo.pack_i16(hi)
 }
 
+/// 16 outputs of a `T`-tap filter of 8-bit samples, in 16 bits: every
+/// partial sum lies between the sums of the negative and the positive
+/// taps (`255 * 88` at most for luma, -4080 at least), so nothing wraps
+/// and the result equals `taps16` with shift 0. `c[t]` holds tap `t`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn taps16_8bit<const T: usize>(v: &[I16x16; 8], c: &[I16x16; 8]) -> I16x16 {
+	let mut acc = v[0].mul(c[0]);
+	for t in 1..T {
+		acc = acc.add(v[t].mul(c[t]));
+	}
+	acc
+}
+
+/// Each tap across a vector.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn singles<const T: usize>(f: &[i32; T]) -> [I16x16; 8] {
+	let mut out = [I16x16::splat(0); 8];
+	for t in 0..T {
+		out[t] = I16x16::splat(f[t] as i16);
+	}
+	out
+}
+
+/// Horizontal filter of one row of 8-bit samples (`h_row` with shift 0).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn h_row_8bit<const T: usize>(src: &[u16], c: &[I16x16; 8], out: &mut [i16]) {
+	let w = out.len();
+	let src = &src[..w + T - 1];
+	for x in (0..w).step_by(16) {
+		let win = &src[x..x + 15 + T];
+		let mut v = [I16x16::splat(0); 8];
+		for (t, v) in v.iter_mut().enumerate().take(T) {
+			*v = I16x16::load_u16(&win[t..]);
+		}
+		taps16_8bit::<T>(&v, c).store(&mut out[x..]);
+	}
+}
+
 /// Horizontal filter of one row: `src` holds `out.len() + T - 1` samples;
 /// `out.len()` is a multiple of 16.
 #[target_feature(enable = "avx2")]
@@ -95,6 +136,37 @@ fn interp<const T: usize>(
 	}
 	let ch = pairs(fh);
 	let cv = pairs(fv);
+	if bit_depth == 8 {
+		let (sh, sv) = (singles(fh), singles(fv));
+		if !frac_y {
+			for (r, o) in out.chunks_exact_mut(w).enumerate() {
+				let at = base + r * stride - half;
+				h_row_8bit::<T>(&data[at..], &sh, o);
+			}
+			return;
+		}
+		if !frac_x {
+			for (r, o) in out.chunks_exact_mut(w).enumerate() {
+				let at = base + r * stride - half * stride;
+				let win = &data[at..at + (T - 1) * stride + w];
+				for x in (0..w).step_by(16) {
+					let mut v = [I16x16::splat(0); 8];
+					for (t, v) in v.iter_mut().enumerate().take(T) {
+						*v = I16x16::load_u16(&win[t * stride + x..]);
+					}
+					taps16_8bit::<T>(&v, &sv).store(&mut o[x..]);
+				}
+			}
+			return;
+		}
+		let rows = h + T - 1;
+		for (r, t) in tmp[..rows * w].chunks_exact_mut(w).enumerate() {
+			let at = base + r * stride - half * stride - half;
+			h_row_8bit::<T>(&data[at..], &sh, t);
+		}
+		vertical_tmp::<T>(&tmp[..rows * w], w, &cv, out);
+		return;
+	}
 	if !frac_y {
 		for (r, o) in out.chunks_exact_mut(w).enumerate() {
 			let at = base + r * stride - half;
@@ -121,6 +193,13 @@ fn interp<const T: usize>(
 		let at = base + r * stride - half * stride - half;
 		h_row::<T>(&data[at..], &ch, shift1, t);
 	}
+	vertical_tmp::<T>(&tmp[..rows * w], w, &cv, out);
+}
+
+/// The vertical pass over the horizontally filtered rows in `tmp`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn vertical_tmp<const T: usize>(tmp: &[i16], w: usize, cv: &[I16x16; 4], out: &mut [i16]) {
 	for (r, o) in out.chunks_exact_mut(w).enumerate() {
 		let win = &tmp[r * w..(r + T) * w];
 		for x in (0..w).step_by(16) {
@@ -128,7 +207,7 @@ fn interp<const T: usize>(
 			for (t, v) in v.iter_mut().enumerate().take(T) {
 				*v = I16x16::load(&win[t * w + x..]);
 			}
-			taps16::<T>(&v, &cv, 6, true).store(&mut o[x..]);
+			taps16::<T>(&v, cv, 6, true).store(&mut o[x..]);
 		}
 	}
 }

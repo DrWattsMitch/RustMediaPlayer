@@ -1357,6 +1357,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmp-cli"
+version = "0.2.0"
+dependencies = [
+ "rmp",
+ "rmp-hwaccel",
+ "tempfile",
+]
+
+[[package]]
 name = "rmp-hwaccel"
 version = "0.1.0"
 dependencies = [

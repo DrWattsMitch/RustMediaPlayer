@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use super::ctu::{PicState, SliceDecoder, SliceRefs};
-use super::picture::{Frame, FrameRef, MvField, RefInfo, RefPic, picture_planes};
+use super::picture::{Frame, FrameRef, MvField, PlanePool, RefInfo, RefPic, picture_planes};
 use super::ps::{Layout, MAX_PPS, MAX_SPS, Pps, Sps};
 use super::slice::{self, SliceHeader, SliceType, is_idr, is_irap, nal};
 use super::wpp::{self, Workspaces};
@@ -130,6 +130,8 @@ pub struct HevcDecoderState {
 	in_flight: VecDeque<(u64, FrameRef)>,
 	/// Recycled buffers for pictures published while they decode.
 	live_pool: LivePool,
+	/// Recycled planes of dropped pictures.
+	plane_pool: PlanePool,
 	/// Threads per picture for the rows of WPP slice segments.
 	wpp_threads: usize,
 	workspaces: Arc<Workspaces>,
@@ -187,6 +189,7 @@ impl Default for HevcDecoderState {
 			pool: None,
 			in_flight: VecDeque::new(),
 			live_pool: Arc::new(Mutex::new(Vec::new())),
+			plane_pool: Arc::new(Mutex::new(Vec::new())),
 			wpp_threads: 1,
 			workspaces: Arc::new(Workspaces::default()),
 			damaged_slices: 0,
@@ -672,13 +675,10 @@ impl HevcDecoderState {
 		// picture references.
 		let referenced = !(slice::is_sub_layer_non_ref(t) && u32::from(tid) + 1 >= sps.max_sub_layers);
 		let live = (self.pool.is_some() && referenced).then(|| self.live_frame(&sps, poc));
-		let handle = Arc::new(RefPic::pending(
-			poc,
-			sps.height as usize,
-			sps.ctb_height as usize,
-			sps.log2_ctb_size,
-			live,
-		));
+		let handle = Arc::new(
+			RefPic::pending(poc, sps.height as usize, sps.ctb_height as usize, sps.log2_ctb_size, live)
+				.recycled_into(self.plane_pool.clone()),
+		);
 		self.cur = Some(Box::new(Current {
 			sps,
 			pps,
@@ -742,6 +742,7 @@ impl HevcDecoderState {
 			slices: cur.slices,
 			out: handle.clone(),
 			live_pool: self.live_pool.clone(),
+			plane_pool: self.plane_pool.clone(),
 			wpp_threads: self.wpp_threads,
 			workspaces: self.workspaces.clone(),
 			crop,
@@ -872,6 +873,8 @@ struct PictureJob {
 	slices: Vec<SliceJob>,
 	out: FrameRef,
 	live_pool: LivePool,
+	/// Recycled planes of dropped pictures.
+	plane_pool: PlanePool,
 	/// Threads for the rows of a WPP slice segment.
 	wpp_threads: usize,
 	workspaces: Arc<Workspaces>,
@@ -894,7 +897,8 @@ impl Drop for PoisonGuard {
 impl PictureJob {
 	fn run(self) {
 		let mut guard = PoisonGuard(Some(self.out.clone()));
-		let mut pic = PicState::new(self.sps, self.pps, self.layout, self.poc);
+		let mut pic =
+			PicState::with_pool(self.sps, self.pps, self.layout, self.poc, Some(&self.plane_pool));
 		if self.out.publishes() {
 			pic.out = Some(self.out.clone());
 		}
@@ -908,6 +912,7 @@ impl PictureJob {
 		}
 		if pic.ctb_addr.contains(&u32::MAX) {
 			self.out.incomplete.store(true, Ordering::Release);
+			pic.fill_missing();
 		}
 		pic.advance(true);
 		pic.out = None;
@@ -1061,18 +1066,25 @@ fn crop_samples(f: &Frame, crop: [u32; 4]) -> Vec<u8> {
 	};
 	let ncomp = if f.chroma_format == 0 { 1 } else { 3 };
 	let samples = w * h + (ncomp - 1) * (w >> hs) * (h >> vs);
-	let mut data = Vec::with_capacity(samples * if wide { 2 } else { 1 });
+	let bytes = if wide { 2 } else { 1 };
+	let mut data = vec![0u8; samples * bytes];
+	let mut out = &mut data[..];
 	for (c, p) in f.planes.iter().enumerate().take(ncomp) {
 		let (x0, y0, pw, ph) = if c == 0 { (l, t, w, h) } else { (l >> hs, t >> vs, w >> hs, h >> vs) };
 		for y in 0..ph {
 			let at = p.idx(x0 as isize, (y0 + y) as isize);
 			let row = &p.data[at..at + pw];
+			let (dst, rest) = out.split_at_mut(pw * bytes);
+			out = rest;
+			// Plain zipped loops, so the compiler vectorizes them.
 			if wide {
-				for &v in row {
-					data.extend_from_slice(&v.to_le_bytes());
+				for (d, &v) in dst.chunks_exact_mut(2).zip(row) {
+					d.copy_from_slice(&v.to_le_bytes());
 				}
 			} else {
-				data.extend(row.iter().map(|&v| v as u8));
+				for (d, &v) in dst.iter_mut().zip(row) {
+					*d = v as u8;
+				}
 			}
 		}
 	}

@@ -455,7 +455,7 @@ x264's Baseline `medium`. §7 lists what x264 does that RMP doesn't yet.
   `transcode`, read back with RMP's demuxers and decoders. Checks the
   edit-list delay, exact duration, bit rate, avcC profile, keyframe
   pattern and PSNR, and that bad input is rejected without panicking.
-- `tests/cli.rs::encodes_aac_and_h264`: CLI defaults and options.
+- `crates/rmp-cli/tests/cli.rs::encodes_aac_and_h264`: CLI defaults and options.
 
 ```bash
 cargo test                      # 263 tests, also clean in debug builds

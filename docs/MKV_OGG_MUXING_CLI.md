@@ -7,7 +7,7 @@ that used to live in `examples/transcode.rs`. It covers the design, how each
 part maps to FFmpeg, how the work was verified, and how to extend it. Read
 it before changing anything under `src/container/mkv/muxer.rs`,
 `src/container/ogg/muxer.rs`, `src/codecs/vorbis.rs`, `src/transcode.rs` or
-`src/main.rs`.
+`crates/rmp-cli/src/main.rs`.
 
 It builds on [MKV_FLAC_OPUS_PROCESSING.md](MKV_FLAC_OPUS_PROCESSING.md),
 which describes the demuxers these muxers mirror.
@@ -24,7 +24,7 @@ which describes the demuxers these muxers mirror.
 | **FLAC stats** | Shared STREAMINFO tracker (block/frame bounds, sample count, MD5 by decoding) used by the FLAC, Matroska and Ogg muxers. | `container::flac::stats::FlacStats` |
 | **Matroska demuxer** | `V_UNCOMPRESSED` ↔ `rawvideo` with `ColourSpace` FourCC; `DiscardPadding` → shortened last Opus packet. | `container::mkv::{tracks, demuxer}` |
 | **Transcode library** | The decode → convert → encode → mux pipeline as a library: `Options` (FFmpeg-style parsing), per-container defaults, subtitle copy, `-metadata`, `-f`. | `transcode::{Options, transcode}` |
-| **`rmp` CLI** | `src/main.rs`: inspect (`rmp -i in`, `--show`), convert (`rmp -i in [opts] out`), batch (`rmp -i "dir/*.wav" -f flac out/`, parallel), overwrite protection, cleanup of failed outputs. | `rmp` binary |
+| **`rmp` CLI** | `crates/rmp-cli/src/main.rs`: inspect (`rmp -i in`, `--show`), convert (`rmp -i in [opts] out`), batch (`rmp -i "dir/*.wav" -f flac out/`, parallel), overwrite protection, cleanup of failed outputs. | `rmp` binary |
 | **Wiring** | Muxer selection by extension or MIME for `mkv`/`mka`/`mks`/`webm`/`ogg`/`oga`/`ogx`/`opus`; `Output::create_as` (FFmpeg's `-f`). | `container::select_muxer`, `io::Output` |
 
 ```bash
@@ -356,7 +356,7 @@ What changed from the example:
 - **Encoder flush packets get the output stream id**, and the drain runs in
   stream order, so output is deterministic.
 
-`src/main.rs` adds what a command-line tool needs:
+`crates/rmp-cli/src/main.rs` adds what a command-line tool needs:
 
 | Command | Does |
 | --- | --- |
@@ -448,7 +448,7 @@ Two timestamp differences remain, and both are by design:
   - the FLAC header page rewrite;
   - `.opus` restrictions;
   - the page CRC.
-- **`tests/cli.rs`** runs the `rmp` binary: inspect and `--show`, copies
+- **`crates/rmp-cli/tests/cli.rs`** runs the `rmp` binary: inspect and `--show`, copies
   into every new container, FFmpeg-style options, overwrite protection,
   failure cleanup, unknown options, batch globbing, and the library
   `Options` API with `-f`.
@@ -516,7 +516,7 @@ rmp -y -i in.webm out.webm && diff <(p in.webm) <(p out.webm)
    `is_flag`).
 3. Use it in `transcode`.
 4. Document it in `USAGE` in `main.rs` and in the readme's CLI reference,
-   and add a case to `tests/cli.rs`.
+   and add a case to `crates/rmp-cli/tests/cli.rs`.
 
 ### Rules for contributors touching these muxers
 

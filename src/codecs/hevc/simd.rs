@@ -21,6 +21,28 @@ fn pairs<const T: usize>(f: &[i32; T]) -> [I16x8; 4] {
 	out
 }
 
+/// Each tap splatted across a vector.
+#[inline(always)]
+fn singles<const T: usize>(f: &[i32; T]) -> [I16x8; 8] {
+	let mut out = [I16x8::splat(0); 8];
+	for t in 0..T {
+		out[t] = I16x8::splat(f[t] as i16);
+	}
+	out
+}
+
+/// `taps8` with shift 0 on 8-bit samples, in 16 bits: every partial sum
+/// lies between the sums of the negative and of the positive taps times
+/// 255 (-4080 and 20400 for luma), so nothing wraps.
+#[inline(always)]
+fn taps8_8bit<const T: usize>(v: &[I16x8; 8], c: &[I16x8; 8]) -> I16x8 {
+	let mut acc = v[0].mul(c[0]);
+	for t in 1..T {
+		acc = acc.add(v[t].mul(c[t]));
+	}
+	acc
+}
+
 /// Low 16 bits of each lane, sign-extended (the `as i16` wrap of the
 /// scalar code), so the saturating pack below is exact.
 #[inline(always)]
@@ -72,7 +94,13 @@ fn store_n_u16(v: I16x8, out: &mut [u16], n: usize) {
 /// (and readable samples up to 8 past the last one), `out.len()` is a
 /// multiple of 4.
 #[inline(always)]
-fn h_row<const T: usize>(src: &[u16], c: &[I16x8; 4], shift: u32, out: &mut [i16]) {
+fn h_row<const T: usize>(
+	src: &[u16],
+	c: &[I16x8; 4],
+	c1: Option<&[I16x8; 8]>,
+	shift: u32,
+	out: &mut [i16],
+) {
 	let w = out.len();
 	let mut x = 0;
 	while x < w {
@@ -83,7 +111,11 @@ fn h_row<const T: usize>(src: &[u16], c: &[I16x8; 4], shift: u32, out: &mut [i16
 			std::array::from_fn(
 				|t| if t < T { I16x8::load_u16(&win[t..t + 8]) } else { I16x8::splat(0) },
 			);
-		store_n(taps8::<T>(&v, c, shift, false), &mut out[x..], (w - x).min(8));
+		let r = match c1 {
+			Some(c1) => taps8_8bit::<T>(&v, c1),
+			None => taps8::<T>(&v, c, shift, false),
+		};
+		store_n(r, &mut out[x..], (w - x).min(8));
 		x += 8;
 	}
 }
@@ -124,10 +156,13 @@ fn interp<const T: usize>(
 	}
 	let ch = pairs(fh);
 	let cv = pairs(fv);
+	// 8-bit samples filter in 16 bits (see `taps8_8bit`).
+	let (sh, sv) = (singles(fh), singles(fv));
+	let (sh, sv) = if bit_depth == 8 { (Some(&sh), Some(&sv)) } else { (None, None) };
 	if !frac_y {
 		for (r, o) in out.chunks_exact_mut(w).enumerate() {
 			let at = base + r * stride - half;
-			h_row::<T>(&data[at..], &ch, shift1, o);
+			h_row::<T>(&data[at..], &ch, sh, shift1, o);
 		}
 		return;
 	}
@@ -146,7 +181,11 @@ fn interp<const T: usize>(
 				let v: [I16x8; 8] = std::array::from_fn(|t| {
 					if t < T { I16x8::load_u16(&rows[t][x..x + 8]) } else { I16x8::splat(0) }
 				});
-				store_n(taps8::<T>(&v, &cv, shift1, false), &mut o[x..], (w - x).min(8));
+				let f = match sv {
+					Some(sv) => taps8_8bit::<T>(&v, sv),
+					None => taps8::<T>(&v, &cv, shift1, false),
+				};
+				store_n(f, &mut o[x..], (w - x).min(8));
 			}
 		}
 		return;
@@ -154,7 +193,7 @@ fn interp<const T: usize>(
 	let rows = h + T - 1;
 	for (r, t) in tmp[..rows * w].chunks_exact_mut(w).enumerate() {
 		let at = base + r * stride - half * stride - half;
-		h_row::<T>(&data[at..], &ch, shift1, t);
+		h_row::<T>(&data[at..], &ch, sh, shift1, t);
 	}
 	for (r, o) in out.chunks_exact_mut(w).enumerate() {
 		let rows: [&[i16]; 8] =

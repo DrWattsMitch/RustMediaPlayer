@@ -19,10 +19,15 @@ performance standards of FFmpeg, redesigned for Rust and written in safe Rust.
 Build and install the `rmp` command-line tool from this repository:
 
 ```bash
-cargo install --git https://github.com/DrWattsMitch/RustMediaPlayer
+cargo install --git https://github.com/DrWattsMitch/RustMediaPlayer rmp-cli
 # or, from a checkout:
-cargo install --path .
+cargo install --path crates/rmp-cli
 ```
+
+The binary is called `rmp`; it lives in the `rmp-cli` crate because it
+links both the `rmp` library and the hardware decoders in `rmp-hwaccel`.
+`cargo build`, `cargo run` and `cargo test` at the repository root still
+build and test it.
 
 This compiles `rmp` and places it in your Cargo bin directory. (The `rmp`
 crate on crates.io is an unrelated MessagePack library, so
@@ -509,6 +514,7 @@ output.finish()?;
 rmp -i <input> [--show]                           describe the input
 rmp [-y|-n] -i <input> [options] <output>         convert
 rmp -i "<dir>/*.<ext>" [-f fmt] [-j N] [options] <out-dir>/   batch
+rmp -hwaccels                                     list hardware decoders
 ```
 
 | Option | Meaning |
@@ -518,6 +524,8 @@ rmp -i "<dir>/*.<ext>" [-f fmt] [-j N] [options] <out-dir>/   batch
 | `-y` / `-n` | Overwrite / never overwrite an existing output (the default refuses) |
 | `-j <jobs>` | Files converted at once in batch mode (default: CPU count) |
 | `--show` | When describing an input, also list every packet |
+| `-hwaccel <method>` | Decode video on the GPU when re-encoding: `none` (default), `auto` (first device that takes the stream, else software with a warning), or `videotoolbox`, `vaapi`, `d3d11va`, `mediacodec` (the device must open; a stream it can't decode falls back to software with a warning). Frames are read back for the filters and encoder |
+| `-hwaccels` | List this machine's hardware decoders |
 | `-an`, `-vn`, `-sn` | Drop audio, video or subtitle streams |
 | `-c:a <codec\|copy>` | Audio codec: `aac`, `opus`, `flac`, `pcm_s16le`, `pcm_s24le`, `pcm_s32le`, `pcm_f32le`, `pcm_u8`, `pcm_alaw`, `pcm_mulaw`, ..., or `copy` |
 | `-c:v <codec\|copy>` | Video codec: `h264`, `rawvideo` or `copy` |
@@ -597,7 +605,9 @@ for frame in hw.decode(&packet)? {
 }
 ```
 
-See [docs/HW_DECODING.md](docs/HW_DECODING.md).
+On the command line, `rmp -hwaccel auto -i in.mp4 out.mkv` decodes on the
+GPU when a device takes the stream and in software otherwise, as FFmpeg's
+`-hwaccel` does. See [docs/HW_DECODING.md](docs/HW_DECODING.md).
 
 ## Fork Notice
 

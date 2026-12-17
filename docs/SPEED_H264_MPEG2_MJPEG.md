@@ -75,3 +75,52 @@ threads. A picture that fails to decode during `flush` is dropped.
 - HEVC: MC is about half the time at typical bitrates. The decoder also copies
   each finished CTB row into the shared picture (`publish`, ~5%) and keeps
   8-bit samples in `u16` planes, which doubles memory traffic.
+
+## Round 2 (Dec 17): HEVC and H.264 single-thread
+
+Profiled with a wall-clock sampler (`samply`, cpu-clock events), not
+instruction counts: the last round showed instruction counts don't track
+wall time for HEVC.
+
+| Clip (1 thread)    | Before | After | FFmpeg 6.1.1 = 1.00× |
+|--------------------|-------:|------:|----------------------|
+| HEVC 8-bit (high)  | 1.65×  | 1.52× | |
+| HEVC 10-bit        | 1.55×  | 1.50× | |
+| HEVC 4 Mb/s        | 1.69×  | 1.71× | no change within noise |
+| H.264 6 Mb/s       | 2.10×  | 2.03× | |
+| H.264 High 30 Mb/s | 1.61×  | 1.52× | |
+
+Best of 7 interleaved runs on a noisy 4-core cloud box (about ±5%). Output is
+bit-exact with FFmpeg on all nine test clips at 1 and 3 threads, and corrupted
+HEVC streams decode exactly as before.
+
+**HEVC.**
+- Picture planes are recycled (`PlanePool`): a dropped `RefPic` returns its
+  planes, and new pictures take them instead of allocating and filling
+  ~8 MB each. Recycled planes aren't pre-filled; each CTB is filled
+  mid-grey just before it decodes (`prepare_ctb`), and CTBs never decoded
+  are filled at the end (`fill_missing`), so damaged pictures look exactly as
+  before.
+- The output copy (`crop_samples`) is a plain zipped loop that vectorises.
+- 8-bit interpolation filters run in 16-bit lanes (`taps8_8bit`,
+  `taps16_8bit`): no partial sum can overflow (they stay between −4080 and
+  20400), so it equals the 32-bit `madd` path with half the work. The
+  second pass of 2-D interpolation still uses 32 bits, as FFmpeg does.
+
+**H.264.**
+- Significance-map contexts come from per-category tables, so the
+  coefficient loop has no per-coefficient branch on the block category.
+- Dequantisation runs every coefficient through the same straight-line code
+  (zero stays zero), which vectorises.
+- Tried and dropped: keeping the CABAC engine in locals inside the residual
+  loop (1.3% fewer instructions, no wall-time change).
+
+**What's left.** Both decoders are now limited by work FFmpeg does in
+hand-written assembly or avoids by design:
+- HEVC keeps 8-bit samples in `u16` planes. Every pass over a picture moves
+  twice the bytes FFmpeg does, and that shows up as cache misses spread over
+  prediction, filtering and output. Going to `u8` storage for 8-bit streams is
+  the biggest remaining lever, but it touches nearly every HEVC file.
+- H.264 CABAC residual decoding is 15–43% of the time depending on bitrate,
+  at about 50 instructions per bin. The engine is already FFmpeg's branchless
+  form; FFmpeg's remaining edge here is x86 assembly for the significance map.

@@ -311,7 +311,7 @@ muxer, progressive and fragmented.
   timestamps, playlist SAMPLE-AES keys.
 - `robustness_test.rs`: `sample_aes_webvtt_and_ts_muxer_survive_corruption`,
   Opus added to `mpegts_demuxer_survives_corruption`.
-- `tests/cli.rs`: `transport_stream_and_hls_output`.
+- `crates/rmp-cli/tests/cli.rs`: `transport_stream_and_hls_output`.
 - `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D
   warnings` pass. (`hevc_decoder_test::damaged_hevc_packets_do_not_panic`
   fails, before and after this work: a panic at `codecs/hevc/slice.rs:289`,

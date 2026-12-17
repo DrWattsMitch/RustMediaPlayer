@@ -19,12 +19,44 @@ pub const PAD_CHROMA: usize = 40;
 /// compensation needs the whole block plus its filter taps to fit in the
 /// padding).
 pub fn picture_planes(sps: &super::ps::Sps, fill: u16) -> [Plane; 3] {
-	let plane = |c: usize| {
+	plane_geometry(sps).map(|(w, h, pad)| Plane::new(w, h, pad, fill))
+}
+
+/// Width, height and padding of each plane of a picture of `sps`.
+fn plane_geometry(sps: &super::ps::Sps) -> [(usize, usize, usize); 3] {
+	[0, 1, 2].map(|c| {
 		let (w, h) = sps.plane_size(c);
 		let pad = if c == 0 || sps.chroma_format_idc != 1 { PAD_LUMA } else { PAD_CHROMA };
-		if w == 0 { Plane::new(0, 0, 0, fill) } else { Plane::new(w, h, pad, fill) }
-	};
-	[plane(0), plane(1), plane(2)]
+		if w == 0 { (0, 0, 0) } else { (w, h, pad) }
+	})
+}
+
+/// Planes of finished pictures, recycled for new ones once no reader is
+/// left (a fresh allocation costs page faults on every picture).
+pub type PlanePool = Arc<std::sync::Mutex<Vec<[Plane; 3]>>>;
+
+/// Pictures kept for reuse at most.
+const POOL_MAX: usize = 4;
+
+/// Like [`picture_planes`], reusing pooled planes of the same geometry.
+/// Reused planes are not filled (they hold an old picture): the second
+/// value is false then, and the caller fills each CTB before decoding it.
+pub fn pooled_planes(
+	pool: Option<&PlanePool>,
+	sps: &super::ps::Sps,
+	fill: u16,
+) -> ([Plane; 3], bool) {
+	let fresh = plane_geometry(sps);
+	if let Some(pool) = pool {
+		let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+		let k = pool.iter().position(|ps| {
+			ps.iter().zip(&fresh).all(|(p, &(w, h, pad))| p.width == w && p.height == h && p.pad == pad)
+		});
+		if let Some(k) = k {
+			return (pool.swap_remove(k), false);
+		}
+	}
+	(picture_planes(sps, fill), true)
 }
 
 /// One plane of samples (8-bit streams use the low 8 bits).
@@ -203,6 +235,19 @@ pub struct RefPic {
 	/// The cropped output samples, prepared by the picture job when the
 	/// picture is to be output (so the copy runs on the frame thread).
 	pub output: std::sync::Mutex<Option<Vec<u8>>>,
+	/// Where the planes go when the last handle is dropped.
+	recycle: Option<PlanePool>,
+}
+
+impl Drop for RefPic {
+	fn drop(&mut self) {
+		if let (Some(pool), Some(f)) = (self.recycle.take(), self.done.take()) {
+			let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+			if pool.len() < POOL_MAX {
+				pool.push(f.planes);
+			}
+		}
+	}
 }
 
 pub type FrameRef = Arc<RefPic>;
@@ -241,7 +286,14 @@ impl RefPic {
 			damaged: AtomicU64::new(0),
 			incomplete: AtomicBool::new(false),
 			output: std::sync::Mutex::new(None),
+			recycle: None,
 		}
+	}
+
+	/// Returns the planes to `pool` once the picture is dropped.
+	pub fn recycled_into(mut self, pool: PlanePool) -> Self {
+		self.recycle = Some(pool);
+		self
 	}
 
 	/// Damaged slice segments or missing CTBs (valid once it is done).

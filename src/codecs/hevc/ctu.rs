@@ -94,13 +94,27 @@ pub struct PicState {
 	/// A WPP row thread's private copy: it holds only the rows that thread
 	/// decodes (and the edge of the row above); no filtering here.
 	pub workspace: bool,
+	/// The planes started mid-grey (otherwise each CTB is filled as its
+	/// decoding starts).
+	pub filled: bool,
 }
 
 impl PicState {
 	pub fn new(sps: Arc<Sps>, pps: Arc<Pps>, layout: Arc<Layout>, poc: i32) -> Self {
+		Self::with_pool(sps, pps, layout, poc, None)
+	}
+
+	/// Like [`PicState::new`], taking the planes from `pool` if it has some.
+	pub fn with_pool(
+		sps: Arc<Sps>,
+		pps: Arc<Pps>,
+		layout: Arc<Layout>,
+		poc: i32,
+		pool: Option<&super::picture::PlanePool>,
+	) -> Self {
 		let (w, h) = (sps.width as usize, sps.height as usize);
 		let mid = 1u16 << (sps.bit_depth - 1);
-		let planes = super::picture::picture_planes(&sps, mid);
+		let (planes, filled) = super::picture::pooled_planes(pool, &sps, mid);
 		let (w4, h4) = (w.div_ceil(4), h.div_ceil(4));
 		let mincb = (sps.min_cb_width * sps.min_cb_height) as usize;
 		let nctb = (sps.ctb_width * sps.ctb_height) as usize;
@@ -136,9 +150,46 @@ impl PicState {
 			sao_last_row: [None; 3],
 			out: None,
 			workspace: false,
+			filled,
 			sps,
 			pps,
 			layout,
+		}
+	}
+
+	/// Fills CTB `rs` with mid-grey before it is decoded, if the planes
+	/// were recycled (fresh planes start mid-grey). A CTB that fails part
+	/// way, or is never decoded, then looks the same either way.
+	#[inline]
+	pub fn prepare_ctb(&mut self, rs: usize) {
+		if self.filled {
+			return;
+		}
+		let cw = self.sps.ctb_width as usize;
+		let log2 = self.sps.log2_ctb_size;
+		let (x0, y0) = ((rs % cw) << log2, (rs / cw) << log2);
+		let x1 = (x0 + (1 << log2)).min(self.sps.width as usize);
+		let y1 = (y0 + (1 << log2)).min(self.sps.height as usize);
+		let mid = 1u16 << (self.sps.bit_depth - 1);
+		for c in 0..self.sps.num_comps() {
+			let (hs, vs) = (self.sps.hshift[c] as usize, self.sps.vshift[c] as usize);
+			let p = &mut self.planes[c];
+			for y in y0 >> vs..y1 >> vs {
+				let at = p.idx(0, y as isize);
+				p.data[at + (x0 >> hs)..at + (x1 >> hs)].fill(mid);
+			}
+		}
+	}
+
+	/// Fills the CTBs that were never decoded (see [`PicState::prepare_ctb`]).
+	pub fn fill_missing(&mut self) {
+		if self.filled {
+			return;
+		}
+		for rs in 0..self.ctb_addr.len() {
+			if self.ctb_addr[rs] == u32::MAX {
+				self.prepare_ctb(rs);
+			}
 		}
 	}
 }
@@ -523,6 +574,7 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 				}
 			}
 			let rs = cy * cw + cx;
+			self.pic.prepare_ctb(rs);
 			self.pic.ctb_addr[rs] = self.cur_slice_addr;
 			self.pic.ctb_slice[rs] = self.slice_idx;
 			self.ctb_x = (cx as i32) << log2;
@@ -611,6 +663,7 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 				// rows that are already filtered and published.
 				return Err(DecodeError("hevc: slice overlaps decoded CTBs"));
 			}
+			self.pic.prepare_ctb(rs);
 			self.pic.ctb_addr[rs] = self.cur_slice_addr;
 			self.pic.ctb_slice[rs] = self.slice_idx;
 			let log2 = sps.log2_ctb_size;

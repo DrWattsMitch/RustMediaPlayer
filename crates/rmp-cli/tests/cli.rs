@@ -9,7 +9,7 @@ use rmp::io::Input;
 use rmp::transcode::{Options, transcode};
 
 fn fixture(path: &str) -> String {
-	format!("{}/tests/fixtures/{}", env!("CARGO_MANIFEST_DIR"), path)
+	format!("{}/../../tests/fixtures/{}", env!("CARGO_MANIFEST_DIR"), path)
 }
 
 fn rmp(args: &[&str]) -> (bool, String, String) {
@@ -532,4 +532,44 @@ fn video_and_audio_filters_from_the_command_line() {
 		assert!(!ok, "{args:?} should fail");
 		assert!(!err.is_empty());
 	}
+}
+
+#[test]
+fn hwaccels_lists_the_methods() {
+	let (ok, out, _) = rmp(&["-hwaccels"]);
+	assert!(ok);
+	assert!(out.starts_with("Hardware acceleration methods:"), "{out}");
+}
+
+#[test]
+fn hwaccel_auto_decodes_in_hardware_or_says_why_not() {
+	let dir = tempfile::tempdir().unwrap();
+	let out_path = tmp(&dir, "auto.y4m");
+	let input = fixture("mp4/h264_cavlc_baseline.mp4");
+	let (ok, out, err) = rmp(&["-hwaccel", "auto", "-i", &input, out_path.to_str().unwrap()]);
+	assert!(ok, "{err}");
+	assert!(out_path.exists());
+	if out.contains("(decoded in software)") {
+		assert!(err.contains("warning: stream 0: -hwaccel auto: decoding in software"), "{err}");
+	} else {
+		assert!(out.contains("(decoded on "), "{out}");
+	}
+	// Without -hwaccel nothing is said about it.
+	let sw_path = tmp(&dir, "sw.y4m");
+	let (ok, out, err) = rmp(&["-i", &input, sw_path.to_str().unwrap()]);
+	assert!(ok && !out.contains("decoded") && !err.contains("warning"), "{out}{err}");
+}
+
+#[test]
+fn hwaccel_rejects_unknown_and_missing_backends() {
+	let dir = tempfile::tempdir().unwrap();
+	let out_path = tmp(&dir, "x.y4m");
+	let input = fixture("mp4/h264_cavlc_baseline.mp4");
+	let (ok, _, err) = rmp(&["-hwaccel", "cuda", "-i", &input, out_path.to_str().unwrap()]);
+	assert!(!ok && err.contains("-hwaccel cuda: not supported by RMP"), "{err}");
+	// A backend from another platform can't open here.
+	let other = if cfg!(target_vendor = "apple") { "d3d11va" } else { "videotoolbox" };
+	let (ok, _, err) = rmp(&["-hwaccel", other, "-i", &input, out_path.to_str().unwrap()]);
+	assert!(!ok && err.contains(&format!("no {other} device could be opened")), "{err}");
+	assert!(!out_path.exists());
 }

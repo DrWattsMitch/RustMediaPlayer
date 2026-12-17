@@ -8,7 +8,10 @@ repository = "https://github.com/DrWattsMitch/RustMediaPlayer"
 license = "Apache-2.0"
 
 [workspace]
-members = [".", "crates/rmp-hwaccel"]
+members = [".", "crates/rmp-hwaccel", "crates/rmp-cli"]
+# `cargo build` / `run` / `test` at the root build the library and the
+# `rmp` binary, which lives in crates/rmp-cli (it needs rmp-hwaccel).
+default-members = [".", "crates/rmp-cli"]
 # Its own workspace (nightly + sanitizers): see fuzz/README.md.
 exclude = ["fuzz"]
 

@@ -417,31 +417,34 @@ pub fn chroma422_dc_dequant(c: &[i32], qp: i32, scale: i32, bit_depth: u32) -> [
 /// Dequantises a 4x4 block in place (8.5.12.1), `qp` = QP'. `skip_dc`
 /// leaves coefficient 0 untouched (already-dequantised DC).
 pub fn dequant4(c: &mut [i32; 16], qp: i32, scale: &[i32; 16], skip_dc: bool, bit_depth: u32) {
-	let shift = i64::from(qp / 6);
-	for (i, v) in c.iter_mut().enumerate() {
-		if (skip_dc && i == 0) || *v == 0 {
-			continue;
-		}
-		let x = i64::from(*v) * i64::from(scale[i]);
-		*v = clamp_coeff(
-			if shift >= 4 { x << (shift - 4) } else { (x + (1 << (3 - shift))) >> (4 - shift) },
-			bit_depth,
-		);
+	let dc = c[0];
+	dequant(c, scale, qp / 6 - 4, bit_depth);
+	if skip_dc {
+		c[0] = dc;
 	}
 }
 
 /// Dequantises an 8x8 block in place (8.5.13.1), `qp` = QP'Y.
 pub fn dequant8(c: &mut [i32; 64], qp: i32, scale: &[i32; 64], bit_depth: u32) {
-	let shift = i64::from(qp / 6);
-	for (i, v) in c.iter_mut().enumerate() {
-		if *v == 0 {
-			continue;
+	dequant(c, scale, qp / 6 - 6, bit_depth);
+}
+
+/// `c * scale` shifted left by `shift`, or right with rounding when
+/// `shift` is negative, then clamped. Zero stays zero (the rounding term is
+/// below the divisor), so every coefficient goes through the same
+/// straight-line code, which the compiler vectorizes.
+#[inline(always)]
+fn dequant(c: &mut [i32], scale: &[i32], shift: i32, bit_depth: u32) {
+	let lim = 1i64 << (7 + bit_depth);
+	if shift >= 0 {
+		for (v, &s) in c.iter_mut().zip(scale) {
+			*v = ((i64::from(*v) * i64::from(s)) << shift).clamp(-lim, lim - 1) as i32;
 		}
-		let x = i64::from(*v) * i64::from(scale[i]);
-		*v = clamp_coeff(
-			if shift >= 6 { x << (shift - 6) } else { (x + (1 << (5 - shift))) >> (6 - shift) },
-			bit_depth,
-		);
+	} else {
+		let (r, sh) = (1i64 << (-shift - 1), -shift);
+		for (v, &s) in c.iter_mut().zip(scale) {
+			*v = ((i64::from(*v) * i64::from(s) + r) >> sh).clamp(-lim, lim - 1) as i32;
+		}
 	}
 }
 

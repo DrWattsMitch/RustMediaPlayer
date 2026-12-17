@@ -12,8 +12,9 @@ The work is split across two crates so the core stays free of `unsafe`:
 | `rmp` (`src/hw/`) | The `HwDecoder` / `HwDevice` traits, `GpuFrame`, stream description, bitstream conversion, a slice-level H.264 front end, surface pools, display reordering, a readback adapter | none (`#![deny(unsafe_code)]` covers it) |
 | `rmp-hwaccel` (`crates/rmp-hwaccel/`) | One backend per platform API, each implementing the `rmp::hw` traits | all of it, each block with a `SAFETY:` comment |
 
-`rmp` doesn't depend on `rmp-hwaccel`. An application depends on both, and
-the `rmp` CLI and pipelines don't change.
+`rmp` doesn't depend on `rmp-hwaccel`. An application depends on both. So
+does the `rmp` command-line tool, which lives in its own crate
+(`crates/rmp-cli/`) for that reason; see [The CLI: `-hwaccel`](#the-cli--hwaccel).
 
 ## Backends
 
@@ -193,6 +194,48 @@ with no GPU, so none of the four backends has decoded a frame. Run
 Linux box with `/dev/dri/renderD128` (VAAPI) and a Windows PC (D3D11VA) to
 check them. Android needs an APK or `cargo ndk` + `adb`.
 
+## The CLI: `-hwaccel`
+
+`rmp -hwaccel <method>` decodes video on the GPU when a transcode re-encodes
+it, with FFmpeg's meanings:
+
+| Value | Behavior |
+| --- | --- |
+| `none` (default) | Software decoding; no device is opened |
+| `auto` | The first device (`rmp_hwaccel::devices()` order) that probes and opens the stream. Otherwise software, with a warning that gives each device's reason |
+| `videotoolbox`, `vaapi`, `d3d11va`, `mediacodec` | That backend. If its device can't be opened the command fails (FFmpeg's "Device creation failed"). If it opens but refuses the stream (codec, profile, bit depth, size), decoding falls back to software with a warning |
+
+`vulkan` is refused because the backend doesn't exist yet, and FFmpeg-only
+names (`cuda`, `qsv`, `dxva2`, ...) say they aren't supported by RMP.
+`rmp -hwaccels` lists the devices this machine has and why the others
+couldn't be opened. The stream summary ends in `(decoded on videotoolbox)`
+or `(decoded in software)` whenever `-hwaccel` is given, and fallbacks print
+`rmp: <input>: warning: ...` on stderr. Stream copies and the overlay
+input never use the GPU.
+
+How it fits together:
+
+* `rmp::hw::HwAccel` is the parsed value and `rmp::transcode::Options`
+  carries it (`Options::apply("-hwaccel", ...)`).
+* `rmp::hw::HwDevices` is how a caller hands `rmp` its devices without a
+  dependency on `rmp-hwaccel`: a function that opens them on demand. The
+  CLI passes `rmp_hwaccel::devices`; a library caller that sets none gets
+  software decoding under `auto` and an error for a named backend.
+* `rmp::hw::choose` applies the rules above for one stream, and
+  `HwChoice::into_decoder` wraps a hardware decoder in `ReadbackDecoder`
+  so frames enter the filters and encoder like software ones.
+* The binary moved from `src/main.rs` to `crates/rmp-cli/` (package
+  `rmp-cli`, binary still `rmp`), with its tests in
+  `crates/rmp-cli/tests/cli.rs`. The workspace's `default-members` keeps
+  `cargo build`, `run` and `test` at the root covering it.
+
+Tests: `src/hw/select.rs` checks the selection rules with fake devices,
+and a full transcode whose "hardware" decoder wraps the software one must
+give byte-identical output. `crates/rmp-cli/tests/cli.rs` runs the binary
+(`-hwaccels`, `-hwaccel auto` working or warning, unknown and foreign
+backends refused). On a Mac, `rmp -hwaccel videotoolbox -i in.mp4 out.y4m`
+is the first real-hardware check of the CLI path.
+
 ## Not done
 
 * **Vulkan Video** (`VK_KHR_video_decode_h264/h265/av1`). The H.264 front
@@ -211,6 +254,8 @@ check them. Android needs an APK or `cargo ndk` + `adb`.
   drivers offer as their only option.
 * **Color metadata.** `GpuFrame::color` is left unspecified. VideoToolbox
   attaches it to the pixel buffer itself.
-* **The CLI.** `rmp` doesn't use hardware decoding: the CLI is in the
-  `rmp` crate, which can't depend on `rmp-hwaccel`. A `-hwaccel` flag
-  needs a binary crate on top of both.
+* **`-hwaccel_device`** (pick a VAAPI render node or a GPU by index) and
+  **`-hwaccel_output_format`** (keep frames on the GPU through a GPU
+  encoder). RMP's encoders are software, so frames are always read back.
+* **Falling back mid-stream.** As in FFmpeg, the choice is made when the
+  stream is opened; a hardware decode error later ends the transcode.

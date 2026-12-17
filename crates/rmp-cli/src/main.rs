@@ -5,7 +5,11 @@
 //! rmp -i <input> --show                  ... and every packet
 //! rmp [-y|-n] -i <input> [options] <output>
 //! rmp -i "dir/*.wav" -f flac <out-dir>/  batch, one job per file
+//! rmp -hwaccels                          list hardware decoders
 //! ```
+//!
+//! This crate exists apart from `rmp` so the tool can use `rmp-hwaccel`
+//! (`-hwaccel`), which itself depends on `rmp`.
 //!
 //! Options use FFmpeg's spellings; `rmp --help` lists them.
 
@@ -18,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rmp::Message;
 use rmp::core::traits::*;
 use rmp::core::{RawValue, StreamKind, Time};
+use rmp::hw::{HwAccel, HwDevices};
 use rmp::io::Input;
 use rmp::transcode::{Options, container_of, transcode};
 
@@ -25,6 +30,7 @@ const USAGE: &str = "\
 usage: rmp [-y|-n] -i <input> [-i <overlay>] [options] <output>
        rmp -i <input> [--show]
        rmp -i \"<dir>/*.<ext>\" [-f <format>] [-j <jobs>] [options] <out-dir>/
+       rmp -hwaccels
 
 Without an output, rmp prints the input's streams and tags (--show also
 lists every packet). With one, it copies or transcodes into the container
@@ -41,6 +47,12 @@ Global options:
                         (default auto: CPU count; 1 = single-threaded)
   -xerror               stop at the first video decode error (default: conceal from the
                         last good picture and resync at the next key frame; VP9, AV1)
+  -hwaccel <method>     decode video on the GPU when re-encoding (frames are read back
+                        for filters and the encoder): none (default), auto (first device
+                        that takes the stream, else software), or videotoolbox, vaapi,
+                        d3d11va, mediacodec (that device must open; a stream it can't
+                        decode falls back to software with a warning)
+  -hwaccels             list this machine's hardware decoders and exit
   --show                list packets when inspecting
   -h, --help            this help;  --version  the version
 
@@ -130,6 +142,28 @@ fn describe(error: &Message) -> String {
 	}
 }
 
+/// `rmp -hwaccels`: the devices this machine has, as FFmpeg lists its
+/// hardware acceleration methods.
+fn list_hwaccels() {
+	let (devices, unavailable) = rmp_hwaccel::devices();
+	println!("Hardware acceleration methods:");
+	for device in &devices {
+		println!("{}\t{}", device.backend(), device.description());
+	}
+	if devices.is_empty() {
+		println!("(none available; -hwaccel auto decodes in software)");
+	}
+	for reason in &unavailable {
+		println!("unavailable: {reason}");
+	}
+}
+
+fn print_warnings(input: &str, summary: &rmp::transcode::Summary) {
+	for warning in &summary.warnings {
+		eprintln!("rmp: {input}: warning: {warning}");
+	}
+}
+
 fn parse(args: &[String]) -> Result<Cli, String> {
 	let mut cli = Cli::default();
 	let mut i = 0;
@@ -185,6 +219,9 @@ fn parse(args: &[String]) -> Result<Cli, String> {
 		i += step;
 	}
 	cli.options.extra_inputs = cli.extra_inputs.clone();
+	if cli.options.hwaccel != HwAccel::None {
+		cli.options.hw_devices = HwDevices::new(rmp_hwaccel::devices);
+	}
 	if !cli.extra_inputs.is_empty()
 		&& cli.options.video_filters.as_deref().is_none_or(|f| !f.contains("overlay"))
 	{
@@ -383,6 +420,7 @@ fn batch(pattern: &str, out_dir: &str, cli: &Cli) -> Result<(), String> {
 					match result {
 						Ok(summary) => {
 							println!("{input} -> {} ({} packets)", output.display(), summary.packets);
+							print_warnings(&input, &summary);
 							for report in &summary.reports {
 								println!("{report}");
 							}
@@ -427,6 +465,7 @@ fn run(args: &[String]) -> Result<(), String> {
 	for report in &summary.reports {
 		println!("{report}");
 	}
+	print_warnings(&input, &summary);
 	println!("{input} -> {output}: {} packets, {} frames converted", summary.packets, summary.frames);
 	Ok(())
 }
@@ -436,6 +475,10 @@ fn main() -> ExitCode {
 	if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help" || a == "-help") {
 		println!("{USAGE}");
 		return if args.is_empty() { ExitCode::from(2) } else { ExitCode::SUCCESS };
+	}
+	if args.iter().any(|a| a == "-hwaccels") {
+		list_hwaccels();
+		return ExitCode::SUCCESS;
 	}
 	if args.iter().any(|a| a == "--version" || a == "-version") {
 		println!("rmp {}", env!("CARGO_PKG_VERSION"));

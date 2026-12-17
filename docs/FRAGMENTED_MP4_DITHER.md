@@ -289,7 +289,7 @@ that rounding deletes entirely, but that survives (gain ≈ 1) with dither.
 | Partial files | A fragmented file cut in its last `mdat` plays every complete sample. |
 | Matroska input | `h264_aac.mkv` (pts only) → fragmented MP4: same packets and relative pts. |
 | Robustness | `mp4_demuxer_survives_corruption` now also mutates a fragmented file. |
-| Dither | `process/dither.rs` and `process/audio.rs` unit tests (bounds, bias, signal independence, harmonic removal, noise-shaping spectrum, stability under clipping, 24-bit alignment, determinism); `tests/cli.rs` checks the CLI default, determinism, `none`, and errors. |
+| Dither | `process/dither.rs` and `process/audio.rs` unit tests (bounds, bias, signal independence, harmonic removal, noise-shaping spectrum, stability under clipping, 24-bit alignment, determinism); `crates/rmp-cli/tests/cli.rs` checks the CLI default, determinism, `none`, and errors. |
 | CLI | `movflags_select_the_mp4_layout`: box order for `+faststart` and fragmented output; typos and non-MP4 outputs refused. |
 
 ---

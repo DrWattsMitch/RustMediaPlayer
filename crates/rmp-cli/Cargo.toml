@@ -1,0 +1,24 @@
+[package]
+name = "rmp-cli"
+version = "0.2.0"
+edition = "2024"
+description = "The `rmp` command-line tool: RMP's transcoder with hardware decoding (-hwaccel)."
+repository = "https://github.com/DrWattsMitch/RustMediaPlayer"
+license = "Apache-2.0"
+
+# The binary lives in its own crate because it needs both `rmp` and
+# `rmp-hwaccel`, and `rmp-hwaccel` depends on `rmp`.
+[[bin]]
+name = "rmp"
+path = "src/main.rs"
+
+[features]
+default = ["av1"]
+av1 = ["rmp/av1"]
+
+[dependencies]
+rmp = { path = "../..", default-features = false }
+rmp-hwaccel = { path = "../rmp-hwaccel" }
+
+[dev-dependencies]
+tempfile = "3.10"

@@ -446,7 +446,7 @@ as the MP4 muxer has always done, since it doesn't carry them).
 - `robustness_test.rs`: `mpegts_demuxer_survives_corruption`,
   `playlist_and_mpd_parsers_survive_corruption`,
   `hls_and_dash_survive_corrupted_segments`.
-- `tests/cli.rs`: `transport_streams_and_manifests_as_input`.
+- `crates/rmp-cli/tests/cli.rs`: `transport_streams_and_manifests_as_input`.
 - `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D
   warnings` pass.
 

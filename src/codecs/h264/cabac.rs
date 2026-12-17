@@ -72,6 +72,20 @@ const ABS_OFFSET: [usize; 5] = [0, 10, 20, 30, 39];
 /// bits and a single sentinel `1` bit marking where they end. Bytes are
 /// loaded two at a time when the sentinel leaves the low 16 bits, so most
 /// bins never touch the bitstream.
+/// Context increment = scan position (4x4 blocks, 4:2:0 chroma DC).
+const IDENTITY_CTX: [u8; 63] = {
+	let mut t = [0u8; 63];
+	let mut i = 0;
+	while i < 63 {
+		t[i] = i as u8;
+		i += 1;
+	}
+	t
+};
+
+/// 4:2:2 chroma DC (8 coefficients): Min(i / 2, 2).
+const CHROMA_DC422_CTX: [u8; 7] = [0, 0, 1, 1, 2, 2, 2];
+
 const CABAC_BITS: u32 = 16;
 const CABAC_MASK: u32 = (1 << CABAC_BITS) - 1;
 
@@ -345,23 +359,28 @@ impl<'a> Cabac<'a> {
 				(ctx::SIG_FIELD + SIG_OFFSET[c], ctx::LAST_FIELD + SIG_OFFSET[c], ctx::ABS + ABS_OFFSET[c])
 			}
 		};
-		let sig8 =
-			if self.field { &super::consts::SIG_8X8_FIELD_CTX } else { &super::consts::SIG_8X8_CTX };
-		// Chroma DC: NumC8x8 = 1 (4:2:0, 4 coefficients) or 2 (4:2:2, 8).
-		let dc_div = (max / 4).max(1);
+		// Context increments of significant_coeff_flag and
+		// last_significant_coeff_flag by scan position, from tables so the
+		// loop below has no per-coefficient branch on the category.
+		let (sig_inc, last_inc): (&[u8], &[u8]) = match cat {
+			BlockCat::Luma8x8 => (
+				if self.field { &super::consts::SIG_8X8_FIELD_CTX } else { &super::consts::SIG_8X8_CTX },
+				&super::consts::LAST_8X8_CTX,
+			),
+			// Chroma DC: NumC8x8 = 1 (4:2:0, 4 coefficients) or 2 (4:2:2, 8).
+			BlockCat::ChromaDc if max > 4 => (&CHROMA_DC422_CTX, &CHROMA_DC422_CTX),
+			_ => (&IDENTITY_CTX, &IDENTITY_CTX),
+		};
+		let n = max.saturating_sub(1).min(sig_inc.len()).min(last_inc.len());
+		let (sig_inc, last_inc) = (&sig_inc[..n], &last_inc[..n]);
 		let mut sig = [0u8; 64];
 		let mut count = 0usize;
 		let mut i = 0usize;
-		while i + 1 < max {
-			let (si, li) = match cat {
-				BlockCat::ChromaDc => ((i / dc_div).min(2), (i / dc_div).min(2)),
-				BlockCat::Luma8x8 => (usize::from(sig8[i]), usize::from(super::consts::LAST_8X8_CTX[i])),
-				_ => (i, i),
-			};
-			if self.decision(sig_base + si) {
+		while i < n {
+			if self.decision(sig_base + usize::from(sig_inc[i])) {
 				sig[count] = i as u8;
 				count += 1;
-				if self.decision(last_base + li) {
+				if self.decision(last_base + usize::from(last_inc[i])) {
 					break;
 				}
 			}

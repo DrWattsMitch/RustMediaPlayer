@@ -29,11 +29,14 @@
 //!
 //! Choosing a backend and falling back to software is [`open_first`]: it
 //! tries each device in order and returns why each one declined.
+//! [`choose`] layers FFmpeg's `-hwaccel` rules (none / auto / a named
+//! backend) on top of it for the transcode pipeline.
 
 pub mod bitstream;
 pub mod h264;
 mod readback;
 mod reorder;
+mod select;
 mod slots;
 mod surface;
 
@@ -41,6 +44,7 @@ use std::fmt;
 
 pub use readback::ReadbackDecoder;
 pub use reorder::ReorderQueue;
+pub use select::{BACKENDS, DeviceList, HwAccel, HwChoice, HwDevices, choose};
 pub use slots::{Slot, SlotPool};
 pub use surface::{
 	ColorInfo, DmaBuf, DmaBufPlane, GpuFrame, GpuTexture, NativeSurface, RawHandle, SurfaceFormat,

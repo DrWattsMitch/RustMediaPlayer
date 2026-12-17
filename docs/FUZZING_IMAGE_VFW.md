@@ -193,6 +193,6 @@ refuses both. FFmpeg reads RMP's PNG-in-Matroska output as `png` / `MPNG`.
   unknown FourCC.
 - `tests/container/mkv/muxer_test.rs`: PNG round trip through the wrapper;
   a PNG file opened with the image demuxer muxes into Matroska.
-- `tests/container/detect_test.rs`, `tests/cli.rs`: detection and
+- `tests/container/detect_test.rs`, `crates/rmp-cli/tests/cli.rs`: detection and
   `rmp -i` on images.
 - Fixture commands are in `tools/make_fixtures.sh` (`png_vfw.mkv`).

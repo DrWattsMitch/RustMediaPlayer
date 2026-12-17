@@ -223,7 +223,7 @@ integer and float alike. That is enforced at three levels:
 The same tests were run on **aarch64/NEON** (cross-compiled, under qemu):
 all lib, codec, container, io and process tests pass, and every benchmark
 clip (video and all four audio codecs) decodes byte-identically at `neon`
-and `scalar` to the x86 output. (`tests/cli.rs` spawns the `rmp` binary
+and `scalar` to the x86 output. (`crates/rmp-cli/tests/cli.rs` spawns the `rmp` binary
 directly, so it can't run under user-mode qemu in a container without
 binfmt; the binary itself was checked through qemu by hand.)
 

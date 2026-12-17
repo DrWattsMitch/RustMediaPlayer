@@ -57,6 +57,7 @@ use crate::core::{
 	CodecId, Frame, Metadata, Packet, Pixel, RawValue, Resolver, SampleFormat, SampleLayout, State,
 	Stream, StreamId, StreamKind, TimeBase,
 };
+use crate::hw::{HwAccel, HwChoice, HwDevices};
 use crate::io::{Input, Output};
 use crate::message::Result;
 use crate::process::filter::{Fps, Rounding, VideoSource};
@@ -133,6 +134,12 @@ pub struct Options {
 	/// (VP9 and AV1; see [`crate::codecs::resilience`]). `None`: the
 	/// default policy.
 	pub error_policy: Option<ErrorPolicy>,
+	/// `-hwaccel`: decode video in hardware (frames are read back to
+	/// system memory for the filters and encoder). Default: software.
+	pub hwaccel: HwAccel,
+	/// The hardware devices `-hwaccel` may use. `rmp` can't open them
+	/// itself; the CLI passes `rmp_hwaccel::devices`.
+	pub hw_devices: HwDevices,
 }
 
 /// What a finished transcode did.
@@ -146,6 +153,9 @@ pub struct Summary {
 	pub packets: u64,
 	/// Filter reports (loudnorm's measurements with `print_format`).
 	pub reports: Vec<String>,
+	/// Things the user asked for that didn't happen, e.g. `-hwaccel`
+	/// falling back to software decoding, and why.
+	pub warnings: Vec<String>,
 }
 
 /// Parses `-sample_fmt` names: `u8`, `s16`, `s32`, `s64`, `flt`, `dbl`,
@@ -220,6 +230,7 @@ impl Options {
 					| "-filter_complex"
 					| "-lavfi"
 					| "-r"
+					| "-hwaccel"
 			) || Self::is_container_option(option)
 	}
 
@@ -284,6 +295,7 @@ impl Options {
 				self.audio_filters = Some(v.to_string());
 			}
 			"-r" => self.frame_rate = Some(crate::process::filter::fps::parse_rate(need()?)?),
+			"-hwaccel" => self.hwaccel = HwAccel::parse(need()?)?,
 			"-ar" => self.sample_rate = Some(number(need()?)?),
 			"-ac" => {
 				let v = need()?;
@@ -1091,7 +1103,23 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 						}
 					}
 					out.metadata.title = stream.metadata.title.clone();
-					let decoder = resolver.decoder_for(stream)?;
+					let mut decoded_on = String::new();
+					let decoder = match crate::hw::choose(options.hwaccel, &options.hw_devices, stream)? {
+						HwChoice::Hardware(hw) => {
+							decoded_on = format!(" (decoded on {})", hw.backend());
+							HwChoice::Hardware(hw)
+						}
+						HwChoice::Fallback(why) => {
+							summary.warnings.push(format!(
+								"stream {}: -hwaccel {}: decoding in software: {why}",
+								stream.id.0, options.hwaccel
+							));
+							decoded_on = " (decoded in software)".into();
+							HwChoice::Fallback(why)
+						}
+						choice => choice,
+					}
+					.into_decoder(|| resolver.decoder_for(stream))?;
 					let dec_state = decoder.create_state(&stream.parameters);
 					decoders.insert(stream.id, (decoder, dec_state));
 					let encoder: Box<dyn Encoder> = if codec == "h264" {
@@ -1124,7 +1152,7 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 					let filters =
 						chain.as_ref().map(|c| format!(" [{}]", c.names().join(", "))).unwrap_or_default();
 					summary.streams.push(format!(
-						"stream {}: video {codec_in} -> {codec} {w}x{h} {}{filters}",
+						"stream {}: video {codec_in} -> {codec} {w}x{h} {}{filters}{decoded_on}",
 						stream.id.0,
 						pixel.name()
 					));
