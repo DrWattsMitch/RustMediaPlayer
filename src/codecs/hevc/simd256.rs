@@ -9,9 +9,30 @@
 //! the tests below compare them. Entry points are [`crate::avx2_kernel!`]
 //! functions, so they run only on CPUs with AVX2 (see `crate::simd::avx2`).
 
+use super::picture::{Pixel, PxMut, PxRef};
 use crate::avx2_kernel;
 use crate::simd::I16x8;
 use crate::simd::avx2::{I16x16, I32x8, transpose8x8x2};
+
+/// Loads `s[..16]` widened to `i16` (`vpmovzxbw` for 8-bit samples).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn load16<P: Pixel>(s: &[P]) -> I16x16 {
+	match P::view(s) {
+		PxRef::U8(b) => I16x16::load_u8(b),
+		PxRef::U16(w) => I16x16::load_u16(w),
+	}
+}
+
+/// Stores 16 lanes (within the bit depth) into `d[..16]`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn store16<P: Pixel>(v: I16x16, d: &mut [P]) {
+	match P::view_mut(d) {
+		PxMut::U8(b) => v.pack_u8_16().store(b),
+		PxMut::U16(w) => v.store_u16(w),
+	}
+}
 
 /// Coefficient pairs `(f[2p], f[2p + 1])` across a vector.
 #[target_feature(enable = "avx2")]
@@ -73,14 +94,14 @@ fn singles<const T: usize>(f: &[i32; T]) -> [I16x16; 8] {
 /// Horizontal filter of one row of 8-bit samples (`h_row` with shift 0).
 #[target_feature(enable = "avx2")]
 #[inline]
-fn h_row_8bit<const T: usize>(src: &[u16], c: &[I16x16; 8], out: &mut [i16]) {
+fn h_row_8bit<const T: usize, P: Pixel>(src: &[P], c: &[I16x16; 8], out: &mut [i16]) {
 	let w = out.len();
 	let src = &src[..w + T - 1];
 	for x in (0..w).step_by(16) {
 		let win = &src[x..x + 15 + T];
 		let mut v = [I16x16::splat(0); 8];
 		for (t, v) in v.iter_mut().enumerate().take(T) {
-			*v = I16x16::load_u16(&win[t..]);
+			*v = load16(&win[t..]);
 		}
 		taps16_8bit::<T>(&v, c).store(&mut out[x..]);
 	}
@@ -90,14 +111,14 @@ fn h_row_8bit<const T: usize>(src: &[u16], c: &[I16x16; 8], out: &mut [i16]) {
 /// `out.len()` is a multiple of 16.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn h_row<const T: usize>(src: &[u16], c: &[I16x16; 4], shift: u32, out: &mut [i16]) {
+fn h_row<const T: usize, P: Pixel>(src: &[P], c: &[I16x16; 4], shift: u32, out: &mut [i16]) {
 	let w = out.len();
 	let src = &src[..w + T - 1];
 	for x in (0..w).step_by(16) {
 		let win = &src[x..x + 15 + T];
 		let mut v = [I16x16::splat(0); 8];
 		for (t, v) in v.iter_mut().enumerate().take(T) {
-			*v = I16x16::load_u16(&win[t..]);
+			*v = load16(&win[t..]);
 		}
 		taps16::<T>(&v, c, shift, false).store(&mut out[x..]);
 	}
@@ -107,8 +128,8 @@ fn h_row<const T: usize>(src: &[u16], c: &[I16x16; 4], shift: u32, out: &mut [i1
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2")]
 #[inline]
-fn interp<const T: usize>(
-	data: &[u16],
+fn interp<const T: usize, P: Pixel>(
+	data: &[P],
 	stride: usize,
 	base: usize,
 	fh: &[i32; T],
@@ -129,7 +150,7 @@ fn interp<const T: usize>(
 		for (r, o) in out.chunks_exact_mut(w).enumerate() {
 			let row = &data[base + r * stride..base + r * stride + w];
 			for x in (0..w).step_by(16) {
-				I16x16::load_u16(&row[x..]).shl(shift3).store(&mut o[x..]);
+				load16(&row[x..]).shl(shift3).store(&mut o[x..]);
 			}
 		}
 		return;
@@ -141,7 +162,7 @@ fn interp<const T: usize>(
 		if !frac_y {
 			for (r, o) in out.chunks_exact_mut(w).enumerate() {
 				let at = base + r * stride - half;
-				h_row_8bit::<T>(&data[at..], &sh, o);
+				h_row_8bit::<T, P>(&data[at..], &sh, o);
 			}
 			return;
 		}
@@ -152,7 +173,7 @@ fn interp<const T: usize>(
 				for x in (0..w).step_by(16) {
 					let mut v = [I16x16::splat(0); 8];
 					for (t, v) in v.iter_mut().enumerate().take(T) {
-						*v = I16x16::load_u16(&win[t * stride + x..]);
+						*v = load16(&win[t * stride + x..]);
 					}
 					taps16_8bit::<T>(&v, &sv).store(&mut o[x..]);
 				}
@@ -162,7 +183,7 @@ fn interp<const T: usize>(
 		let rows = h + T - 1;
 		for (r, t) in tmp[..rows * w].chunks_exact_mut(w).enumerate() {
 			let at = base + r * stride - half * stride - half;
-			h_row_8bit::<T>(&data[at..], &sh, t);
+			h_row_8bit::<T, P>(&data[at..], &sh, t);
 		}
 		vertical_tmp::<T>(&tmp[..rows * w], w, &cv, out);
 		return;
@@ -170,7 +191,7 @@ fn interp<const T: usize>(
 	if !frac_y {
 		for (r, o) in out.chunks_exact_mut(w).enumerate() {
 			let at = base + r * stride - half;
-			h_row::<T>(&data[at..], &ch, shift1, o);
+			h_row::<T, P>(&data[at..], &ch, shift1, o);
 		}
 		return;
 	}
@@ -181,7 +202,7 @@ fn interp<const T: usize>(
 			for x in (0..w).step_by(16) {
 				let mut v = [I16x16::splat(0); 8];
 				for (t, v) in v.iter_mut().enumerate().take(T) {
-					*v = I16x16::load_u16(&win[t * stride + x..]);
+					*v = load16(&win[t * stride + x..]);
 				}
 				taps16::<T>(&v, &cv, shift1, false).store(&mut o[x..]);
 			}
@@ -191,7 +212,7 @@ fn interp<const T: usize>(
 	let rows = h + T - 1;
 	for (r, t) in tmp[..rows * w].chunks_exact_mut(w).enumerate() {
 		let at = base + r * stride - half * stride - half;
-		h_row::<T>(&data[at..], &ch, shift1, t);
+		h_row::<T, P>(&data[at..], &ch, shift1, t);
 	}
 	vertical_tmp::<T>(&tmp[..rows * w], w, &cv, out);
 }
@@ -216,23 +237,23 @@ avx2_kernel! {
 	/// 8-tap luma interpolation, `w` a multiple of 16 (as
 	/// `simd::interp_luma`).
 	#[allow(clippy::too_many_arguments)]
-	pub fn interp_luma(data: &[u16], stride: usize, base: usize, fh: &[i32; 8], fv: &[i32; 8], frac_x: bool, frac_y: bool, w: usize, h: usize, bit_depth: u32, out: &mut [i16], tmp: &mut [i16]) {
-		interp::<8>(data, stride, base, fh, fv, frac_x, frac_y, w, h, bit_depth, out, tmp)
+	pub fn interp_luma<P: Pixel>(data: &[P], stride: usize, base: usize, fh: &[i32; 8], fv: &[i32; 8], frac_x: bool, frac_y: bool, w: usize, h: usize, bit_depth: u32, out: &mut [i16], tmp: &mut [i16]) {
+		interp::<8, P>(data, stride, base, fh, fv, frac_x, frac_y, w, h, bit_depth, out, tmp)
 	}
 }
 
 avx2_kernel! {
 	/// 4-tap chroma interpolation, `w` a multiple of 16.
 	#[allow(clippy::too_many_arguments)]
-	pub fn interp_chroma(data: &[u16], stride: usize, base: usize, fh: &[i32; 4], fv: &[i32; 4], frac_x: bool, frac_y: bool, w: usize, h: usize, bit_depth: u32, out: &mut [i16], tmp: &mut [i16]) {
-		interp::<4>(data, stride, base, fh, fv, frac_x, frac_y, w, h, bit_depth, out, tmp)
+	pub fn interp_chroma<P: Pixel>(data: &[P], stride: usize, base: usize, fh: &[i32; 4], fv: &[i32; 4], frac_x: bool, frac_y: bool, w: usize, h: usize, bit_depth: u32, out: &mut [i16], tmp: &mut [i16]) {
+		interp::<4, P>(data, stride, base, fh, fv, frac_x, frac_y, w, h, bit_depth, out, tmp)
 	}
 }
 
 avx2_kernel! {
 	/// Default-weighted uni-prediction store, `w` a multiple of 16 (as
 	/// `simd::put_uni`, and exact for the same reason).
-	pub fn put_uni(dst: &mut [u16], stride: usize, at: usize, src: &[i16], w: usize, h: usize, bit_depth: u32) {
+	pub fn put_uni<P: Pixel>(dst: &mut [P], stride: usize, at: usize, src: &[i16], w: usize, h: usize, bit_depth: u32) {
 		let shift = 14 - bit_depth;
 		let round = I16x16::splat(if shift > 0 { 1 << (shift - 1) } else { 0 });
 		let (zero, max) = (I16x16::splat(0), I16x16::splat(((1i32 << bit_depth) - 1) as i16));
@@ -241,7 +262,7 @@ avx2_kernel! {
 			let s = &src[r * w..r * w + w];
 			for x in (0..w).step_by(16) {
 				let v = I16x16::load(&s[x..]).saturating_add(round).shr(shift).clamp(zero, max);
-				v.store_u16(&mut row[x..]);
+				store16(v, &mut row[x..]);
 			}
 		}
 	}
@@ -251,7 +272,7 @@ avx2_kernel! {
 	/// Default-weighted bi-prediction store, `w` a multiple of 16 (as
 	/// `simd::put_bi`).
 	#[allow(clippy::too_many_arguments)]
-	pub fn put_bi(dst: &mut [u16], stride: usize, at: usize, a: &[i16], b: &[i16], w: usize, h: usize, bit_depth: u32) {
+	pub fn put_bi<P: Pixel>(dst: &mut [P], stride: usize, at: usize, a: &[i16], b: &[i16], w: usize, h: usize, bit_depth: u32) {
 		let shift = 15 - bit_depth;
 		let round = I16x16::splat(1 << (shift - 1));
 		let (zero, max) = (I16x16::splat(0), I16x16::splat(((1i32 << bit_depth) - 1) as i16));
@@ -260,7 +281,7 @@ avx2_kernel! {
 			let (ra, rb) = (&a[r * w..r * w + w], &b[r * w..r * w + w]);
 			for x in (0..w).step_by(16) {
 				let v = I16x16::load(&ra[x..]).saturating_add(I16x16::load(&rb[x..])).saturating_add(round);
-				v.shr(shift).clamp(zero, max).store_u16(&mut row[x..]);
+				store16(v.shr(shift).clamp(zero, max), &mut row[x..]);
 			}
 		}
 	}
@@ -388,16 +409,16 @@ avx2_kernel! {
 	/// above are p. The same as two `simd::deblock_luma_h` calls 8 columns
 	/// apart, whose samples are disjoint.
 	#[allow(clippy::too_many_arguments)]
-	pub fn deblock_luma_h(data: &mut [u16], stride: usize, at: usize, beta: [i32; 4], tc: [i32; 4], no_p: [bool; 4], no_q: [bool; 4], max: i32) {
+	pub fn deblock_luma_h<P: Pixel>(data: &mut [P], stride: usize, at: usize, beta: [i32; 4], tc: [i32; 4], no_p: [bool; 4], no_q: [bool; 4], max: i32) {
 		let top = at - 4 * stride;
 		let win = &mut data[top..top + 7 * stride + 16];
 		let mut v = [I16x16::splat(0); 8];
 		for (r, v) in v.iter_mut().enumerate() {
-			*v = I16x16::load_u16(&win[r * stride..]);
+			*v = load16(&win[r * stride..]);
 		}
 		luma_lines(&mut v, beta, tc, no_p, no_q, max);
 		for (r, v) in v.iter().enumerate().take(7).skip(1) {
-			v.store_u16(&mut win[r * stride..]);
+			store16(*v, &mut win[r * stride..]);
 		}
 	}
 }
@@ -408,21 +429,21 @@ avx2_kernel! {
 	/// left are p. Rows `r` and `r + 8` share a vector, one per 128-bit
 	/// half, so one in-lane transpose serves both 8x8 blocks.
 	#[allow(clippy::too_many_arguments)]
-	pub fn deblock_luma_v(data: &mut [u16], stride: usize, at: usize, beta: [i32; 4], tc: [i32; 4], no_p: [bool; 4], no_q: [bool; 4], max: i32) {
+	pub fn deblock_luma_v<P: Pixel>(data: &mut [P], stride: usize, at: usize, beta: [i32; 4], tc: [i32; 4], no_p: [bool; 4], no_q: [bool; 4], max: i32) {
 		let left = at - 4;
 		let win = &mut data[left..left + 15 * stride + 8];
 		let mut rows = [I16x16::splat(0); 8];
 		for (r, v) in rows.iter_mut().enumerate() {
 			*v = I16x16::from_halves(
-				I16x8::load_u16(&win[r * stride..]),
-				I16x8::load_u16(&win[(r + 8) * stride..]),
+				P::load8(&win[r * stride..]),
+				P::load8(&win[(r + 8) * stride..]),
 			);
 		}
 		let mut v = transpose8x8x2(rows);
 		luma_lines(&mut v, beta, tc, no_p, no_q, max);
 		for (r, row) in transpose8x8x2(v).iter().enumerate() {
-			row.lo().store_u16(&mut win[r * stride..]);
-			row.hi().store_u16(&mut win[(r + 8) * stride..]);
+			P::store8(row.lo(), &mut win[r * stride..]);
+			P::store8(row.hi(), &mut win[(r + 8) * stride..]);
 		}
 	}
 }
@@ -464,11 +485,12 @@ mod tests {
 				for y in 0..64 {
 					for x in 0..96 {
 						let i = p.idx(x, y);
-						p.data[i] = if extreme {
+						let v = if extreme {
 							if rng.next() & 1 == 0 { 0 } else { max as u16 }
 						} else {
 							(rng.next() % (max + 1)) as u16
 						};
+						p.set(i, v);
 					}
 				}
 				p.extend_edges();
@@ -516,10 +538,10 @@ mod tests {
 					let mut p2 = p1.clone();
 					let at = p1.idx(0, 0);
 					let s = p1.stride;
-					put_uni(tok, &mut p1.data, s, at, &a, w, h, bit_depth);
+					put_uni(tok, p1.px_mut::<u16>(), s, at, &a, w, h, bit_depth);
 					mc::put_uni_scalar(&mut p2, at, &a, w, h, bit_depth, None);
 					assert_eq!(p1.data, p2.data, "uni bd {bit_depth} {w}x{h}");
-					put_bi(tok, &mut p1.data, s, at, &a, &b, w, h, bit_depth);
+					put_bi(tok, p1.px_mut::<u16>(), s, at, &a, &b, w, h, bit_depth);
 					mc::put_bi_scalar(&mut p2, at, &a, &b, w, h, bit_depth, None);
 					assert_eq!(p1.data, p2.data, "bi bd {bit_depth} {w}x{h}");
 				}

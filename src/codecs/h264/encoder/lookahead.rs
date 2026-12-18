@@ -14,12 +14,16 @@
 //! one that they should start a new GOP (`scenecut_internal`, threshold
 //! 40).
 
+use std::collections::HashMap;
+
 use super::macroblock::Source;
 use super::transform::satd4;
 
 /// Half-resolution luma of one picture, with its intra cost estimate.
 #[derive(Debug, Clone)]
 pub struct Lowres {
+	/// Identity of the picture (its input index), the key of [`Costs`].
+	pub id: u64,
 	pub w: usize,
 	pub h: usize,
 	pub data: Vec<u8>,
@@ -43,7 +47,7 @@ impl Lowres {
 				data[y * w + x] = ((s(0, 0) + s(1, 0) + s(0, 1) + s(1, 1) + 2) >> 2) as u8;
 			}
 		}
-		let mut l = Self { w, h, data, intra: Vec::new() };
+		let mut l = Self { id: 0, w, h, data, intra: Vec::new() };
 		l.intra = l.intra_costs();
 		l
 	}
@@ -106,11 +110,27 @@ impl Lowres {
 	}
 
 	fn block(&self, x: i32, y: i32) -> [u8; 64] {
+		if x >= 0 && y >= 0 && x as usize + 8 <= self.w && y as usize + 8 <= self.h {
+			let (x, y) = (x as usize, y as usize);
+			return std::array::from_fn(|k| self.data[(y + k / 8) * self.w + x + k % 8]);
+		}
 		std::array::from_fn(|k| self.at(x + (k % 8) as i32, y + (k / 8) as i32))
 	}
 
 	fn sad8(&self, other: &Lowres, bx: usize, by: usize, mx: i32, my: i32) -> u32 {
 		let (x0, y0) = ((bx * 8) as i32, (by * 8) as i32);
+		let (rx, ry) = (x0 + mx, y0 + my);
+		if rx >= 0 && ry >= 0 && rx as usize + 8 <= other.w && ry as usize + 8 <= other.h {
+			// Inside the picture: no edge clamping.
+			let (rx, ry) = (rx as usize, ry as usize);
+			let mut sum = 0;
+			for j in 0..8 {
+				let s = &self.data[(by * 8 + j) * self.w + bx * 8..][..8];
+				let r = &other.data[(ry + j) * other.w + rx..][..8];
+				sum += s.iter().zip(r).map(|(&a, &b)| u32::from(a.abs_diff(b))).sum::<u32>();
+			}
+			return sum;
+		}
 		let mut sum = 0;
 		for j in 0..8 {
 			for i in 0..8 {
@@ -209,11 +229,65 @@ pub fn frame_cost(p0: &Lowres, p1: Option<&Lowres>, b: &Lowres) -> (u64, usize) 
 	(total, intra)
 }
 
+/// Memo of [`frame_cost`] results by picture identities (x264 keeps the
+/// same in `lowres_costs`): the lookahead asks for the same pairs again as
+/// the queue moves along, and each is a full half-resolution search.
+#[derive(Debug, Clone, Default)]
+pub struct Costs {
+	map: HashMap<(u64, u64, u64), (u64, usize)>,
+	/// Threads for [`Costs::prefetch`] (any count gives the same result).
+	pub workers: usize,
+}
+
+type Job<'a> = (&'a Lowres, Option<&'a Lowres>, &'a Lowres);
+
+fn key(p0: &Lowres, p1: Option<&Lowres>, b: &Lowres) -> (u64, u64, u64) {
+	(p0.id, p1.map_or(u64::MAX, |p| p.id), b.id)
+}
+
+impl Costs {
+	#[cfg(test)]
+	pub fn new(workers: usize) -> Self {
+		Self { map: HashMap::new(), workers }
+	}
+
+	/// [`frame_cost`], computed once per triple.
+	pub fn get(&mut self, p0: &Lowres, p1: Option<&Lowres>, b: &Lowres) -> (u64, usize) {
+		*self.map.entry(key(p0, p1, b)).or_insert_with(|| frame_cost(p0, p1, b))
+	}
+
+	/// Computes the missing costs of `jobs` in parallel.
+	pub fn prefetch(&mut self, jobs: &[Job<'_>]) {
+		let mut todo: Vec<Job<'_>> = Vec::new();
+		for &(p0, p1, b) in jobs {
+			let k = key(p0, p1, b);
+			if !self.map.contains_key(&k) && !todo.iter().any(|&(a, c, d)| key(a, c, d) == k) {
+				todo.push((p0, p1, b));
+			}
+		}
+		if todo.len() <= 1 || self.workers <= 1 {
+			return;
+		}
+		let mut results = vec![(0u64, 0usize); todo.len()];
+		super::me::bands(self.workers, results.iter_mut().zip(&todo), |_, (out, &(p0, p1, b))| {
+			*out = frame_cost(p0, p1, b);
+		});
+		for (&(p0, p1, b), r) in todo.iter().zip(results) {
+			self.map.insert(key(p0, p1, b), r);
+		}
+	}
+
+	/// Forgets costs involving pictures before `oldest`.
+	pub fn prune(&mut self, oldest: u64) {
+		self.map.retain(|&(a, _, c), _| a >= oldest && c >= oldest);
+	}
+}
+
 /// Whether `cur`, predicted from `prev`, is a scene cut. `since_idr` is
 /// its distance from the last IDR picture and `gop` the maximum.
-pub fn is_scenecut(prev: &Lowres, cur: &Lowres, since_idr: u32, gop: u32) -> bool {
+pub fn is_scenecut(costs: &mut Costs, prev: &Lowres, cur: &Lowres, since_idr: u32, gop: u32) -> bool {
 	let icost: u64 = cur.intra.iter().map(|&c| u64::from(c)).sum();
-	let (pcost, _) = frame_cost(prev, None, cur);
+	let (pcost, _) = costs.get(prev, None, cur);
 	let (t_max, t_min) = (0.40f64, 0.10f64);
 	let keyint_min = (gop / 10).max(1);
 	let bias = if since_idr <= keyint_min / 4 {
@@ -230,19 +304,29 @@ pub fn is_scenecut(prev: &Lowres, cur: &Lowres, since_idr: u32, gop: u32) -> boo
 /// The number of B pictures before the next anchor (x264 `--b-adapt 1`).
 /// `frames[0]` is the last coded anchor, `frames[1..]` the queued pictures
 /// in display order (at most `bframes + 1` of them are looked at).
-pub fn decide(frames: &[&Lowres], bframes: usize) -> usize {
+pub fn decide(costs: &mut Costs, frames: &[&Lowres], bframes: usize) -> usize {
 	let n = frames.len() - 1;
 	if bframes == 0 || n < 2 {
 		return 0;
 	}
+	// Everything the decision may look at, computed up front in parallel
+	// (a few may go unused when the decision stops early).
+	let mut jobs: Vec<Job<'_>> = vec![
+		(frames[0], None, frames[2]),
+		(frames[0], Some(frames[2]), frames[1]),
+		(frames[0], None, frames[1]),
+		(frames[1], None, frames[2]),
+	];
+	jobs.extend((2..=bframes.min(n - 1)).map(|j| (frames[0], None, frames[j + 1])));
+	costs.prefetch(&jobs);
 	let mbs = frames[0].blocks() as u64;
-	let (cost2p1, intra2) = frame_cost(frames[0], None, frames[2]);
+	let (cost2p1, intra2) = costs.get(frames[0], None, frames[2]);
 	if intra2 as u64 > mbs / 2 {
 		return 0;
 	}
-	let (cost1b1, _) = frame_cost(frames[0], Some(frames[2]), frames[1]);
-	let (cost1p0, _) = frame_cost(frames[0], None, frames[1]);
-	let (cost2p0, _) = frame_cost(frames[1], None, frames[2]);
+	let (cost1b1, _) = costs.get(frames[0], Some(frames[2]), frames[1]);
+	let (cost1p0, _) = costs.get(frames[0], None, frames[1]);
+	let (cost2p0, _) = costs.get(frames[1], None, frames[2]);
 	if cost1p0 + cost2p0 < cost1b1 + cost2p1 {
 		return 0;
 	}
@@ -253,7 +337,7 @@ pub fn decide(frames: &[&Lowres], bframes: usize) -> usize {
 	let mut j = 2;
 	while j <= bframes.min(n - 1) {
 		let pthresh = (INTER_THRESH - P_SENS_BIAS * (j as i64 - 1)).max(INTER_THRESH / 10);
-		let (pcost, intra) = frame_cost(frames[0], None, frames[j + 1]);
+		let (pcost, intra) = costs.get(frames[0], None, frames[j + 1]);
 		if pcost as i64 > pthresh * mbs as i64 || intra as u64 > mbs / 3 {
 			break;
 		}
@@ -287,11 +371,19 @@ mod tests {
 					as u8
 			}
 		};
-		let frames: Vec<Lowres> = (0..5).map(|t| Lowres::new(&source(64, 64, tex(t)))).collect();
+		let frames: Vec<Lowres> = (0..5)
+			.map(|t| Lowres { id: t as u64, ..Lowres::new(&source(64, 64, tex(t))) })
+			.collect();
 		let refs: Vec<&Lowres> = frames.iter().collect();
-		assert!(decide(&refs, 3) >= 1);
-		let other = Lowres::new(&source(64, 64, |x, y| ((x * x + y * 31) % 251) as u8));
-		assert!(is_scenecut(&frames[0], &other, 30, 250));
-		assert!(!is_scenecut(&frames[0], &frames[1], 30, 250));
+		for workers in [1, 3] {
+			let mut costs = Costs::new(workers);
+			assert!(decide(&mut costs, &refs, 3) >= 1);
+			let other =
+				Lowres { id: 9, ..Lowres::new(&source(64, 64, |x, y| ((x * x + y * 31) % 251) as u8)) };
+			assert!(is_scenecut(&mut costs, &frames[0], &other, 30, 250));
+			assert!(!is_scenecut(&mut costs, &frames[0], &frames[1], 30, 250));
+			// Cached costs are the computed ones.
+			assert_eq!(costs.get(&frames[0], None, &frames[1]), frame_cost(&frames[0], None, &frames[1]));
+		}
 	}
 }

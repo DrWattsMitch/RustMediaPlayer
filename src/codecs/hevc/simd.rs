@@ -7,6 +7,7 @@
 //! `(s[i + 2p], s[i + 2p + 1])` times `(f[2p], f[2p + 1])` summed over `p`
 //! give four 32-bit outputs per `madd`, exactly, for any 16-bit input.
 
+use super::picture::Pixel;
 use crate::multiversion;
 use crate::simd::{I16x8, I32x4};
 
@@ -78,14 +79,15 @@ fn store_n(v: I16x8, out: &mut [i16], n: usize) {
 	}
 }
 
+/// Stores the first `n` (4 or 8) lanes, each within the bit depth.
 #[inline(always)]
-fn store_n_u16(v: I16x8, out: &mut [u16], n: usize) {
+fn store_n_px<P: Pixel>(v: I16x8, out: &mut [P], n: usize) {
 	if n == 8 {
-		v.store_u16(out);
+		P::store8(v, out);
 	} else {
 		let a = v.to_array();
 		for (o, &x) in out[..n].iter_mut().zip(&a[..n]) {
-			*o = x as u16;
+			*o = P::px(i32::from(x));
 		}
 	}
 }
@@ -94,8 +96,8 @@ fn store_n_u16(v: I16x8, out: &mut [u16], n: usize) {
 /// (and readable samples up to 8 past the last one), `out.len()` is a
 /// multiple of 4.
 #[inline(always)]
-fn h_row<const T: usize>(
-	src: &[u16],
+fn h_row<const T: usize, P: Pixel>(
+	src: &[P],
 	c: &[I16x8; 4],
 	c1: Option<&[I16x8; 8]>,
 	shift: u32,
@@ -108,9 +110,7 @@ fn h_row<const T: usize>(
 		// then provably in bounds (no per-load checks).
 		let win = &src[x..x + 16];
 		let v: [I16x8; 8] =
-			std::array::from_fn(
-				|t| if t < T { I16x8::load_u16(&win[t..t + 8]) } else { I16x8::splat(0) },
-			);
+			std::array::from_fn(|t| if t < T { P::load8(&win[t..t + 8]) } else { I16x8::splat(0) });
 		let r = match c1 {
 			Some(c1) => taps8_8bit::<T>(&v, c1),
 			None => taps8::<T>(&v, c, shift, false),
@@ -125,8 +125,8 @@ fn h_row<const T: usize>(
 /// top-left integer sample in `data`).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn interp<const T: usize>(
-	data: &[u16],
+fn interp<const T: usize, P: Pixel>(
+	data: &[P],
 	stride: usize,
 	base: usize,
 	fh: &[i32; T],
@@ -148,7 +148,7 @@ fn interp<const T: usize>(
 			let row = &data[base + r * stride..];
 			let mut x = 0;
 			while x < w {
-				store_n(I16x8::load_u16(&row[x..]).shl(shift3), &mut o[x..], (w - x).min(8));
+				store_n(P::load8(&row[x..]).shl(shift3), &mut o[x..], (w - x).min(8));
 				x += 8;
 			}
 		}
@@ -162,7 +162,7 @@ fn interp<const T: usize>(
 	if !frac_y {
 		for (r, o) in out.chunks_exact_mut(w).enumerate() {
 			let at = base + r * stride - half;
-			h_row::<T>(&data[at..], &ch, sh, shift1, o);
+			h_row::<T, P>(&data[at..], &ch, sh, shift1, o);
 		}
 		return;
 	}
@@ -172,15 +172,18 @@ fn interp<const T: usize>(
 	if !frac_x {
 		for (r, o) in out.chunks_exact_mut(w).enumerate() {
 			let at = base + (r * stride) - half * stride;
-			let rows: [&[u16]; 8] =
+			let rows: [&[P]; 8] =
 				std::array::from_fn(
 					|t| if t < T { &data[at + t * stride..at + t * stride + w8] } else { &[] },
 				);
 			for g in 0..w8 / 8 {
 				let x = g * 8;
-				let v: [I16x8; 8] = std::array::from_fn(|t| {
-					if t < T { I16x8::load_u16(&rows[t][x..x + 8]) } else { I16x8::splat(0) }
-				});
+				let v: [I16x8; 8] =
+					std::array::from_fn(
+						|t| {
+							if t < T { P::load8(&rows[t][x..x + 8]) } else { I16x8::splat(0) }
+						},
+					);
 				let f = match sv {
 					Some(sv) => taps8_8bit::<T>(&v, sv),
 					None => taps8::<T>(&v, &cv, shift1, false),
@@ -193,7 +196,7 @@ fn interp<const T: usize>(
 	let rows = h + T - 1;
 	for (r, t) in tmp[..rows * w].chunks_exact_mut(w).enumerate() {
 		let at = base + r * stride - half * stride - half;
-		h_row::<T>(&data[at..], &ch, sh, shift1, t);
+		h_row::<T, P>(&data[at..], &ch, sh, shift1, t);
 	}
 	for (r, o) in out.chunks_exact_mut(w).enumerate() {
 		let rows: [&[i16]; 8] =
@@ -213,16 +216,16 @@ multiversion! {
 	/// 8-tap luma interpolation (`w.is_multiple_of(4)`; `out` and `tmp` readable 8
 	/// past each row).
 	#[allow(clippy::too_many_arguments)]
-	pub fn interp_luma(data: &[u16], stride: usize, base: usize, fh: &[i32; 8], fv: &[i32; 8], frac_x: bool, frac_y: bool, w: usize, h: usize, bit_depth: u32, out: &mut [i16], tmp: &mut [i16]) {
-		interp::<8>(data, stride, base, fh, fv, frac_x, frac_y, w, h, bit_depth, out, tmp)
+	pub fn interp_luma<P: Pixel>(data: &[P], stride: usize, base: usize, fh: &[i32; 8], fv: &[i32; 8], frac_x: bool, frac_y: bool, w: usize, h: usize, bit_depth: u32, out: &mut [i16], tmp: &mut [i16]) {
+		interp::<8, P>(data, stride, base, fh, fv, frac_x, frac_y, w, h, bit_depth, out, tmp)
 	}
 }
 
 multiversion! {
 	/// 4-tap chroma interpolation (as [`interp_luma`]).
 	#[allow(clippy::too_many_arguments)]
-	pub fn interp_chroma(data: &[u16], stride: usize, base: usize, fh: &[i32; 4], fv: &[i32; 4], frac_x: bool, frac_y: bool, w: usize, h: usize, bit_depth: u32, out: &mut [i16], tmp: &mut [i16]) {
-		interp::<4>(data, stride, base, fh, fv, frac_x, frac_y, w, h, bit_depth, out, tmp)
+	pub fn interp_chroma<P: Pixel>(data: &[P], stride: usize, base: usize, fh: &[i32; 4], fv: &[i32; 4], frac_x: bool, frac_y: bool, w: usize, h: usize, bit_depth: u32, out: &mut [i16], tmp: &mut [i16]) {
+		interp::<4, P>(data, stride, base, fh, fv, frac_x, frac_y, w, h, bit_depth, out, tmp)
 	}
 }
 
@@ -233,7 +236,7 @@ multiversion! {
 	/// `(v + round) >> shift` clamped to `[0, max]`: the saturating add is
 	/// exact because `max << shift` stays below `i16::MAX` for every bit
 	/// depth up to 12, so any saturated sum clamps to `max` (or 0) anyway.
-	pub fn put_uni(dst: &mut [u16], stride: usize, at: usize, src: &[i16], w: usize, h: usize, bit_depth: u32) {
+	pub fn put_uni<P: Pixel>(dst: &mut [P], stride: usize, at: usize, src: &[i16], w: usize, h: usize, bit_depth: u32) {
 		let shift = 14 - bit_depth;
 		let round = I16x8::splat(if shift > 0 { 1 << (shift - 1) } else { 0 });
 		let (zero, max) = (I16x8::splat(0), I16x8::splat(((1i32 << bit_depth) - 1) as i16));
@@ -244,7 +247,7 @@ multiversion! {
 			for g in 0..w8 / 8 {
 				let x = g * 8;
 				let v = I16x8::load(&s[x..x + 8]).saturating_add(round).shr(shift).clamp(zero, max);
-				store_n_u16(v, &mut row[x..x + 8], (w - x).min(8));
+				store_n_px(v, &mut row[x..x + 8], (w - x).min(8));
 			}
 		}
 	}
@@ -254,7 +257,7 @@ multiversion! {
 	/// Default-weighted bi-prediction store (as [`put_uni`]); exact for the
 	/// same reason as [`put_uni`] (`max << (15 - bit_depth)` < `i16::MAX`).
 	#[allow(clippy::too_many_arguments)]
-	pub fn put_bi(dst: &mut [u16], stride: usize, at: usize, a: &[i16], b: &[i16], w: usize, h: usize, bit_depth: u32) {
+	pub fn put_bi<P: Pixel>(dst: &mut [P], stride: usize, at: usize, a: &[i16], b: &[i16], w: usize, h: usize, bit_depth: u32) {
 		let shift = 15 - bit_depth;
 		let round = I16x8::splat(1 << (shift - 1));
 		let (zero, max) = (I16x8::splat(0), I16x8::splat(((1i32 << bit_depth) - 1) as i16));
@@ -265,7 +268,7 @@ multiversion! {
 			for g in 0..w8 / 8 {
 				let x = g * 8;
 				let v = I16x8::load(&ra[x..x + 8]).saturating_add(I16x8::load(&rb[x..x + 8])).saturating_add(round);
-				store_n_u16(v.shr(shift).clamp(zero, max), &mut row[x..x + 8], (w - x).min(8));
+				store_n_px(v.shr(shift).clamp(zero, max), &mut row[x..x + 8], (w - x).min(8));
 			}
 		}
 	}
@@ -275,23 +278,23 @@ multiversion! {
 	/// Edge-offset SAO of `n` samples (`n.is_multiple_of(8)`) starting at `at`; see
 	/// `filter::sao_edge_run`.
 	#[allow(clippy::too_many_arguments)]
-	pub fn sao_edge(src: &[u16], dst: &mut [u16], at: usize, n: usize, d0: isize, d1: isize, offs: &[i16; 5], max: i32) {
+	pub fn sao_edge<P: Pixel>(src: &[P], dst: &mut [P], at: usize, n: usize, d0: isize, d1: isize, offs: &[i16; 5], max: i32) {
 		let (zero, maxv) = (I16x8::splat(0), I16x8::splat(max as i16));
 		let two = I16x8::splat(2);
 		let o: [I16x8; 5] = std::array::from_fn(|k| I16x8::splat(offs[k]));
 		let (a0, b0) = (at.wrapping_add_signed(d0), at.wrapping_add_signed(d1));
 		let mut i = 0;
 		while i < n {
-			let cur = I16x8::load_u16(&src[at + i..]);
-			let a = I16x8::load_u16(&src[a0 + i..]);
-			let b = I16x8::load_u16(&src[b0 + i..]);
+			let cur = P::load8(&src[at + i..]);
+			let a = P::load8(&src[a0 + i..]);
+			let b = P::load8(&src[b0 + i..]);
 			// sign(cur - x) as (x < cur) - (cur < x), masks being -1.
 			let e = two.add(cur.lt(a)).sub(a.lt(cur)).add(cur.lt(b)).sub(b.lt(cur));
 			let mut off = o[0];
 			for k in 1..5 {
 				off = e.eq(I16x8::splat(k as i16)).select(o[k], off);
 			}
-			cur.add(off).clamp(zero, maxv).store_u16(&mut dst[at + i..]);
+			P::store8(cur.add(off).clamp(zero, maxv), &mut dst[at + i..]);
 			i += 8;
 		}
 	}
@@ -300,19 +303,19 @@ multiversion! {
 multiversion! {
 	/// Band-offset SAO of a row of `n` samples (`n.is_multiple_of(8)`): bands
 	/// `pos..pos + 4` (mod 32) get `offs[0..4]`.
-	pub fn sao_band(row: &mut [u16], n: usize, shift: u32, pos: u8, offs: &[i16; 4], max: i32) {
+	pub fn sao_band<P: Pixel>(row: &mut [P], n: usize, shift: u32, pos: u8, offs: &[i16; 4], max: i32) {
 		let (zero, maxv) = (I16x8::splat(0), I16x8::splat(max as i16));
 		let (p, m31) = (I16x8::splat(i16::from(pos)), I16x8::splat(31));
 		let o: [I16x8; 4] = std::array::from_fn(|k| I16x8::splat(offs[k]));
 		let mut i = 0;
 		while i < n {
-			let v = I16x8::load_u16(&row[i..]);
+			let v = P::load8(&row[i..]);
 			let k = v.shr(shift).sub(p).and(m31);
 			let mut off = zero;
 			for (j, oj) in o.iter().enumerate() {
 				off = k.eq(I16x8::splat(j as i16)).select(*oj, off);
 			}
-			v.add(off).clamp(zero, maxv).store_u16(&mut row[i..]);
+			P::store8(v.add(off).clamp(zero, maxv), &mut row[i..]);
 			i += 8;
 		}
 	}
@@ -496,12 +499,12 @@ multiversion! {
 	/// Luma deblocking of a horizontal edge: 8 columns starting at `at`
 	/// (the first q0 sample), rows above are p.
 	#[allow(clippy::too_many_arguments)]
-	pub fn deblock_luma_h(data: &mut [u16], stride: usize, at: usize, beta: [i32; 2], tc: [i32; 2], no_p: [bool; 2], no_q: [bool; 2], max: i32) {
+	pub fn deblock_luma_h<P: Pixel>(data: &mut [P], stride: usize, at: usize, beta: [i32; 2], tc: [i32; 2], no_p: [bool; 2], no_q: [bool; 2], max: i32) {
 		let top = at - 4 * stride;
-		let mut v: [I16x8; 8] = std::array::from_fn(|r| I16x8::load_u16(&data[top + r * stride..]));
+		let mut v: [I16x8; 8] = std::array::from_fn(|r| P::load8(&data[top + r * stride..]));
 		luma_lines(&mut v, beta, tc, no_p, no_q, max);
 		for r in 1..7 {
-			v[r].store_u16(&mut data[top + r * stride..]);
+			P::store8(v[r], &mut data[top + r * stride..]);
 		}
 	}
 }
@@ -510,14 +513,14 @@ multiversion! {
 	/// Luma deblocking of a vertical edge: 8 rows starting at `at` (the
 	/// first q0 sample), columns to the left are p.
 	#[allow(clippy::too_many_arguments)]
-	pub fn deblock_luma_v(data: &mut [u16], stride: usize, at: usize, beta: [i32; 2], tc: [i32; 2], no_p: [bool; 2], no_q: [bool; 2], max: i32) {
+	pub fn deblock_luma_v<P: Pixel>(data: &mut [P], stride: usize, at: usize, beta: [i32; 2], tc: [i32; 2], no_p: [bool; 2], no_q: [bool; 2], max: i32) {
 		let left = at - 4;
-		let rows: [I16x8; 8] = std::array::from_fn(|r| I16x8::load_u16(&data[left + r * stride..]));
+		let rows: [I16x8; 8] = std::array::from_fn(|r| P::load8(&data[left + r * stride..]));
 		let mut v = crate::simd::transpose8x8(rows);
 		luma_lines(&mut v, beta, tc, no_p, no_q, max);
 		let rows = crate::simd::transpose8x8(v);
 		for (r, row) in rows.iter().enumerate() {
-			row.store_u16(&mut data[left + r * stride..]);
+			P::store8(*row, &mut data[left + r * stride..]);
 		}
 	}
 }
@@ -543,9 +546,9 @@ mod tests {
 		for y in 0..48 {
 			for x in 0..64 {
 				let i = p.idx(x, y);
-				p.data[i] =
-					if extreme { if rng.next() & 1 == 0 { 0 } else { max } } else { rng.next() % (max + 1) }
-						as u16;
+				let v =
+					if extreme { if rng.next() & 1 == 0 { 0 } else { max } } else { rng.next() % (max + 1) };
+				p.set(i, v as u16);
 			}
 		}
 		p.extend_edges();
@@ -579,6 +582,57 @@ mod tests {
 									"bd {bit_depth} chroma {chroma} f {fx},{fy} w {w} h {h} at {x},{y}"
 								);
 							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// A `u8` copy of an 8-bit `u16` plane.
+	fn narrow(p: &Plane) -> Plane {
+		let mut q = Plane::with_depth(p.width, p.height, p.pad, 0, true);
+		for i in 0..p.len() {
+			q.set(i, p.at(i));
+		}
+		q
+	}
+
+	/// 8-bit pictures are stored as `u8`: every kernel gives the same
+	/// prediction and the same stored samples as on `u16` planes, on the
+	/// SIMD and the scalar paths.
+	#[test]
+	fn u8_planes_match_u16_planes() {
+		let mut rng = Rng(0x0808_0808);
+		for extreme in [false, true] {
+			let p16 = plane(&mut rng, 8, extreme);
+			let p8 = narrow(&p16);
+			for chroma in [false, true] {
+				let fracs = if chroma { 8 } else { 4 };
+				for fx in 0..fracs {
+					for fy in 0..fracs {
+						for &w in &[4usize, 8, 12, 16, 32, 64] {
+							let h = [4, 8, 16][rng.next() as usize % 3];
+							let x = (rng.next() % 200) as isize - 100;
+							let y = (rng.next() % 200) as isize - 100;
+							let (mut a, mut b) = (vec![0i16; w * h + 8], vec![0i16; w * h + 8]);
+							let mut tmp = vec![0i16; mc::TMP_LEN];
+							mc::interpolate(&p16, x, y, fx, fy, w, h, chroma, 8, &mut a, &mut tmp);
+							mc::interpolate(&p8, x, y, fx, fy, w, h, chroma, 8, &mut b, &mut tmp);
+							assert_eq!(a, b, "chroma {chroma} f {fx},{fy} w {w} at {x},{y}");
+							mc::interpolate_scalar(&p8, x, y, fx, fy, w, h, chroma, 8, &mut b, &mut tmp);
+							assert_eq!(a, b, "scalar chroma {chroma} f {fx},{fy} w {w}");
+							// Stores: uni, bi and weighted, into both widths.
+							let (mut d16, mut d8) = (p16.clone(), p8.clone());
+							let at = d16.idx(3, 5);
+							let wp = Some((mc::Wp { weight: 37, offset: -9 }, 5));
+							mc::put_uni(&mut d16, at, &a, w, h, 8, None);
+							mc::put_uni(&mut d8, at, &a, w, h, 8, None);
+							mc::put_bi(&mut d16, at, &a, &b, w, h, 8, None);
+							mc::put_bi(&mut d8, at, &a, &b, w, h, 8, None);
+							mc::put_uni(&mut d16, at, &a, w, h, 8, wp);
+							mc::put_uni(&mut d8, at, &a, w, h, 8, wp);
+							assert!(narrow(&d16).data == d8.data, "stores w {w}");
 						}
 					}
 				}
@@ -954,7 +1008,7 @@ multiversion! {
 	/// added to the prediction directly, as FFmpeg's `idct_add` functions do.
 	/// The sums and clips are the same, so the samples are identical.
 	#[allow(clippy::too_many_arguments)]
-	pub fn idct16_add(
+	pub fn idct16_add<P: Pixel>(
 		coeffs: &[i32],
 		n: usize,
 		max_x: usize,
@@ -962,7 +1016,7 @@ multiversion! {
 		bit_depth: u32,
 		a: &mut [i16],
 		b: &mut [i16],
-		dst: &mut [u16],
+		dst: &mut [P],
 		stride: usize,
 		at: usize,
 		max: i32,
@@ -991,7 +1045,7 @@ multiversion! {
 				// Row bx + k of the residual, columns by..by + 8.
 				for (k, v) in t.iter().enumerate() {
 					let row = &mut dst[at + (bx + k) * stride + by..];
-					I16x8::load_u16(row).saturating_add(*v).clamp(zero, maxv).store_u16(row);
+					P::store8(P::load8(row).saturating_add(*v).clamp(zero, maxv), row);
 				}
 				bx += 8;
 			}
@@ -1003,14 +1057,14 @@ multiversion! {
 multiversion! {
 	/// Adds the residual `v` of a DC-only `n`x`n` block (`n >= 8`) to the
 	/// prediction at `at`, clipping to `0..=max`.
-	pub fn dc_add(dst: &mut [u16], stride: usize, at: usize, n: usize, v: i32, max: i32) {
+	pub fn dc_add<P: Pixel>(dst: &mut [P], stride: usize, at: usize, n: usize, v: i32, max: i32) {
 		let (zero, maxv, dc) = (I16x8::splat(0), I16x8::splat(max as i16), I16x8::splat(v as i16));
 		for y in 0..n {
 			let row = &mut dst[at + y * stride..];
 			let mut x = 0;
 			while x < n {
 				let px = &mut row[x..];
-				I16x8::load_u16(px).saturating_add(dc).clamp(zero, maxv).store_u16(px);
+				P::store8(P::load8(px).saturating_add(dc).clamp(zero, maxv), px);
 				x += 8;
 			}
 		}
@@ -1022,7 +1076,7 @@ multiversion! {
 	/// and clips to `0..=max`. Rows must have 8 readable samples from every
 	/// multiple of 8 (padded planes do); only the block is written. The
 	/// 16-bit saturating add clips exactly like the scalar 32-bit add.
-	pub fn add_residual(dst: &mut [u16], stride: usize, at: usize, res: &[i32], n: usize, max: i32) {
+	pub fn add_residual<P: Pixel>(dst: &mut [P], stride: usize, at: usize, res: &[i32], n: usize, max: i32) {
 		let (zero, maxv) = (I16x8::splat(0), I16x8::splat(max as i16));
 		for y in 0..n {
 			let row = &mut dst[at + y * stride..];
@@ -1034,8 +1088,8 @@ multiversion! {
 				} else {
 					I32x4::splat(0)
 				});
-				let v = I16x8::load_u16(&row[x..]).saturating_add(rv).clamp(zero, maxv);
-				store_n_u16(v, &mut row[x..], (n - x).min(8));
+				let v = P::load8(&row[x..]).saturating_add(rv).clamp(zero, maxv);
+				store_n_px(v, &mut row[x..], (n - x).min(8));
 				x += 8;
 			}
 		}
@@ -1075,7 +1129,7 @@ multiversion! {
 	/// `madd` on (ref[i], ref[i + 1]) pairs, exactly (fact 0 gives ref[i]).
 	/// Rows of `dst` must be readable 8 samples from `at`.
 	#[allow(clippy::too_many_arguments)]
-	pub fn intra_angular(refs: &[i16], base: usize, n: usize, angle: i32, transpose: bool, dst: &mut [u16], at: usize, s: usize) {
+	pub fn intra_angular<P: Pixel>(refs: &[i16], base: usize, n: usize, angle: i32, transpose: bool, dst: &mut [P], at: usize, s: usize) {
 		if !transpose {
 			for y in 0..n {
 				let (w, start) = angular_row(base, y, angle);
@@ -1083,7 +1137,7 @@ multiversion! {
 				let o = &mut dst[at + y * s..];
 				let mut x = 0;
 				while x < n {
-					store_n_u16(angular8(row, x, w), &mut o[x..], (n - x).min(8));
+					store_n_px(angular8(row, x, w), &mut o[x..], (n - x).min(8));
 					x += 8;
 				}
 			}
@@ -1094,7 +1148,7 @@ multiversion! {
 			});
 			for (y, vy) in v.iter().enumerate() {
 				for (x, &p) in vy.iter().take(4).enumerate() {
-					dst[at + x * s + y] = p as u16;
+					dst[at + x * s + y] = P::px(i32::from(p));
 				}
 			}
 		} else {
@@ -1105,7 +1159,7 @@ multiversion! {
 					let rows: [I16x8; 8] = std::array::from_fn(|k| angular8(&refs[ws[k].1..], x, ws[k].0));
 					let t = crate::simd::transpose8x8(rows);
 					for (k, v) in t.iter().enumerate() {
-						v.store_u16(&mut dst[at + (x + k) * s + y..]);
+						P::store8(*v, &mut dst[at + (x + k) * s + y..]);
 					}
 				}
 			}
@@ -1118,7 +1172,7 @@ multiversion! {
 	/// `dst` (stride `s`):
 	/// `(n-1-x) L[y] + (x+1) TR + (n-1-y) T[x] + (y+1) BL + n >> log2(n)+1`,
 	/// as two `madd`s of sample pairs by weight pairs, exactly.
-	pub fn intra_planar(top: &[u16; 129], left: &[u16; 129], n: usize, dst: &mut [u16], at: usize, s: usize) {
+	pub fn intra_planar<P: Pixel>(top: &[u16; 129], left: &[u16; 129], n: usize, dst: &mut [P], at: usize, s: usize) {
 		let shift = n.trailing_zeros() + 1;
 		let (tr, bl) = (top[1 + n] as i16, left[1 + n] as i16);
 		let rnd = I32x4::splat(n as i32);
@@ -1142,7 +1196,7 @@ multiversion! {
 				let t = I16x8::load_u16(&top[1 + x..]);
 				let lo = lt.madd(w0).add(t.zip_lo(blv).madd(wy)).add(rnd).shr(shift);
 				let hi = lt.madd(w1).add(t.zip_hi(blv).madd(wy)).add(rnd).shr(shift);
-				store_n_u16(lo.pack_i16(hi), &mut o[x..], (n - x).min(8));
+				store_n_px(lo.pack_i16(hi), &mut o[x..], (n - x).min(8));
 				x += 8;
 			}
 		}

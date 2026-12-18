@@ -32,13 +32,17 @@
 //! [`choose`] layers FFmpeg's `-hwaccel` rules (none / auto / a named
 //! backend) on top of it for the transcode pipeline.
 
+pub mod accel;
+pub mod av1;
 pub mod bitstream;
 pub mod h264;
+pub mod hevc;
 mod readback;
 mod reorder;
 mod select;
 mod slots;
 mod surface;
+pub mod vp9;
 
 use std::fmt;
 
@@ -327,3 +331,5 @@ pub fn open_first(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_codecs;

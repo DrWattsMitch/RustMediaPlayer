@@ -274,7 +274,8 @@ fn parse_handler(hdlr: &[u8]) -> StreamKind {
 	match hdlr.get(8..12) {
 		Some(b"vide") => StreamKind::Video,
 		Some(b"soun") => StreamKind::Audio,
-		Some(b"sbtl" | b"subt" | b"text") => StreamKind::Subtitle,
+		// `clcp`: closed caption tracks (`c608`).
+		Some(b"sbtl" | b"subt" | b"text" | b"clcp") => StreamKind::Subtitle,
 		_ => StreamKind::Other,
 	}
 }

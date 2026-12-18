@@ -266,7 +266,7 @@ fn resolve_codec(fmt: &Fmt) -> Result<(CodecId, Layout)> {
 	Ok((CodecId::new(id), Layout::Pcm))
 }
 
-fn parse_list_chunk(list: &[u8], metadata: &mut Metadata) {
+pub(crate) fn parse_list_chunk(list: &[u8], metadata: &mut Metadata) {
 	if list.len() < 4 || &list[..4] != b"INFO" {
 		return;
 	}

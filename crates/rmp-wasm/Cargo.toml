@@ -1,0 +1,23 @@
+[package]
+name = "rmp-wasm"
+version = "0.1.0"
+edition = "2024"
+description = "RMP in the browser: a wasm-bindgen API that demuxes and decodes media held in memory."
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No http (no sockets in wasm) and no threads (std::thread can't spawn
+# there). AV1 stays off: rav1d needs `libc`, which is empty on
+# wasm32-unknown-unknown.
+rmp = { path = "../..", default-features = false }
+serde_json = "1.0.139"
+wasm-bindgen = "0.2.100"
+
+[features]
+# AV1 through rav1d, for targets where it builds (wasm32-wasip1,
+# wasm32-unknown-emscripten, native).
+av1 = ["rmp/av1"]

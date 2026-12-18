@@ -20,11 +20,20 @@ impl Input {
 	/// manifests.
 	pub fn open_with(input: impl AsRef<str>, options: &StreamingOptions) -> Result<Self> {
 		let location = input.as_ref();
-		let io: Box<dyn Io> = match source::parse_source(location)? {
-			source::Source::File(path) => Box::new(File::open(path)?),
-			source::Source::Url(url) => Box::new(HttpIo::open(&url)?),
-		};
-		Self::from_io(io, location, options)
+		Self::from_io(open_io(location)?, location, options)
+	}
+
+	/// Adds the closed captions in the video as subtitle streams
+	/// (`eia_608`, and `eia_708` when present); see
+	/// [`container::captions`].
+	pub fn with_captions(self) -> Result<Self> {
+		Ok(Self { demuxer: Box::new(container::captions::CaptionDemuxer::new(self.demuxer)?) })
+	}
+
+	/// Like [`Self::with_captions`], with the captions decoded into
+	/// `subrip` streams (for writing `.srt`, `.vtt` or Matroska).
+	pub fn with_decoded_captions(self) -> Result<Self> {
+		Ok(Self { demuxer: Box::new(container::captions::CaptionDemuxer::decoded(self.demuxer)?) })
 	}
 
 	fn from_io(io: Box<dyn Io>, location: &str, options: &StreamingOptions) -> Result<Self> {
@@ -50,9 +59,26 @@ impl Input {
 
 		io.seek(0)?;
 
+		if container::vobsub::looks_like_idx(&buffer) {
+			// The subpictures are in the `.sub` file next to the index.
+			let sub = container::vobsub::sub_location(location)
+				.ok_or(Message::Container("vobsub: can't name the .sub file of this index"))?;
+			return Ok(Self {
+				demuxer: Box::new(container::vobsub::VobSubDemuxer::new(io, open_io(&sub)?)?),
+			});
+		}
+
 		let demuxer = container::detect(&buffer[..], io)?;
 		Ok(Self { demuxer })
 	}
+}
+
+/// A file or URL for reading.
+fn open_io(location: &str) -> Result<Box<dyn Io>> {
+	Ok(match source::parse_source(location)? {
+		source::Source::File(path) => Box::new(File::open(path)?),
+		source::Source::Url(url) => Box::new(HttpIo::open(&url)?),
+	})
 }
 
 impl Demuxer for Input {

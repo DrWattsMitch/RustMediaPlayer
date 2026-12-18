@@ -135,11 +135,14 @@ impl ScalingList {
 	}
 }
 
-/// `profile_tier_level()`: everything is skipped except the profile.
-fn profile_tier_level(bs: &mut BitReader, max_sub_layers_minus1: usize) -> u8 {
-	bs.skip(2 + 1);
+/// `profile_tier_level()`: everything is skipped except the general
+/// tier, profile and level.
+fn profile_tier_level(bs: &mut BitReader, max_sub_layers_minus1: usize) -> (bool, u8, u8) {
+	bs.skip(2);
+	let tier = bs.bit();
 	let profile_idc = bs.bits(5) as u8;
-	bs.skip(32 + 4 + 43 + 1 + 8);
+	bs.skip(32 + 4 + 43 + 1);
+	let level_idc = bs.bits(8) as u8;
 	let mut sub_profile = [false; 8];
 	let mut sub_level = [false; 8];
 	for i in 0..max_sub_layers_minus1 {
@@ -159,7 +162,7 @@ fn profile_tier_level(bs: &mut BitReader, max_sub_layers_minus1: usize) -> u8 {
 			bs.skip(8);
 		}
 	}
-	profile_idc
+	(tier, profile_idc, level_idc)
 }
 
 /// `st_ref_pic_set(idx)` (§7.3.7).
@@ -260,6 +263,14 @@ pub struct Sps {
 	pub id: usize,
 	/// sps_max_sub_layers_minus1 + 1.
 	pub max_sub_layers: u32,
+	/// sps_video_parameter_set_id.
+	pub vps_id: u8,
+	/// sps_temporal_id_nesting_flag.
+	pub temporal_id_nesting: bool,
+	/// general_tier_flag (High tier).
+	pub tier: bool,
+	/// general_level_idc (30 × the level number).
+	pub level_idc: u8,
 	/// general_profile_idc (4 and up: range extensions and later).
 	pub profile_idc: u8,
 	/// ChromaArrayType: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
@@ -321,11 +332,11 @@ impl Sps {
 	pub fn parse(rbsp: &[u8]) -> PsResult<Self> {
 		let mut bs = BitReader::new(rbsp);
 		bs.skip(16); // NAL header
-		bs.skip(4); // sps_video_parameter_set_id
+		let vps_id = bs.bits(4) as u8;
 		let max_sub_layers_minus1 = bs.bits(3) as usize;
 		check(max_sub_layers_minus1 < 7, "hevc: invalid sub layer count")?;
-		bs.skip(1);
-		let profile = profile_tier_level(&mut bs, max_sub_layers_minus1);
+		let temporal_id_nesting = bs.bit();
+		let (tier, profile, level_idc) = profile_tier_level(&mut bs, max_sub_layers_minus1);
 		let id = bs.ue() as usize;
 		check(id < MAX_SPS, "hevc: invalid sps id")?;
 		let chroma_format_idc = bs.ue();
@@ -477,6 +488,10 @@ impl Sps {
 		let shifts = |v: u32| if chroma_format_idc == 0 { [0; 3] } else { [0, v, v] };
 		Ok(Self {
 			max_sub_layers: max_sub_layers_minus1 as u32 + 1,
+			vps_id,
+			temporal_id_nesting,
+			tier,
+			level_idc,
 			profile_idc: profile,
 			id,
 			chroma_format_idc,

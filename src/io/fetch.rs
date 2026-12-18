@@ -23,9 +23,11 @@ fn is_url(location: &str) -> bool {
 /// Reads resources, reusing one HTTP connection pool for all of them.
 #[derive(Default)]
 pub struct Fetcher {
+	#[cfg(feature = "http")]
 	client: Option<reqwest::blocking::Client>,
 }
 
+#[cfg(feature = "http")]
 fn http_error(e: reqwest::Error) -> Message {
 	Message::Io(std::io::Error::other(e.to_string()))
 }
@@ -55,6 +57,12 @@ impl Fetcher {
 		Ok(out)
 	}
 
+	#[cfg(not(feature = "http"))]
+	fn fetch_http(&mut self, _url: &str, _range: Option<ByteRange>) -> Result<Vec<u8>> {
+		Err(Message::Unsupported("this build of rmp has no http support (the `http` feature)".into()))
+	}
+
+	#[cfg(feature = "http")]
 	fn fetch_http(&mut self, url: &str, range: Option<ByteRange>) -> Result<Vec<u8>> {
 		if self.client.is_none() {
 			self.client = Some(reqwest::blocking::Client::builder().build().map_err(http_error)?);

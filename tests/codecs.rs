@@ -68,3 +68,12 @@ mod resolver_test;
 
 #[path = "codecs/hdr_metadata_test.rs"]
 mod hdr_metadata_test;
+
+#[path = "codecs/mpeg4_decoder_test.rs"]
+mod mpeg4_decoder_test;
+
+#[path = "codecs/dts_decoder_test.rs"]
+mod dts_decoder_test;
+
+#[path = "codecs/mlp_decoder_test.rs"]
+mod mlp_decoder_test;

@@ -19,6 +19,18 @@ pub fn detect(data: &[u8], io: Box<dyn Io>) -> Result<Box<dyn Demuxer>> {
 		return riff::RiffProbe::create_demuxer(io);
 	}
 
+	if crate::container::asf::AsfProbe::demuxer_matches(data) {
+		return crate::container::asf::AsfProbe::create_demuxer(io);
+	}
+
+	if crate::container::avi::AviProbe::demuxer_matches(data) {
+		return crate::container::avi::AviProbe::create_demuxer(io);
+	}
+
+	if crate::container::flv::FlvProbe::demuxer_matches(data) {
+		return crate::container::flv::FlvProbe::create_demuxer(io);
+	}
+
 	if y4m::Y4mProbe::demuxer_matches(data) {
 		return y4m::Y4mProbe::create_demuxer(io);
 	}
@@ -81,8 +93,17 @@ pub fn detect(data: &[u8], io: Box<dyn Io>) -> Result<Box<dyn Demuxer>> {
 		return crate::container::sup::SupProbe::create_demuxer(io);
 	}
 
-	// AC-3's 16-bit sync word is stronger than MPEG audio's, and the probe
-	// demands a run of consistent syncframes.
+	// MLP/TrueHD's major sync carries a 16-bit CRC: checked first.
+	if crate::container::mlp::MlpProbe::demuxer_matches(data) {
+		return crate::container::mlp::MlpProbe::create_demuxer(io);
+	}
+
+	// DTS's 32-bit sync words, then AC-3's 16-bit one, are stronger than
+	// MPEG audio's; both probes demand a run of consistent frames.
+	if crate::container::dts::DtsProbe::demuxer_matches(data) {
+		return crate::container::dts::DtsProbe::create_demuxer(io);
+	}
+
 	if ac3::Ac3Probe::demuxer_matches(data) {
 		return ac3::Ac3Probe::create_demuxer(io);
 	}

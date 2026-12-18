@@ -64,6 +64,7 @@ mod transform;
 mod vlc;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::consts::max_dpb_mbs;
@@ -72,6 +73,7 @@ use super::decode::{Frame as Picture, SliceFilter};
 use super::params::{Dequant, ScalingLists};
 use super::recon::Plane;
 use crate::codecs::bitstream::BitWriter;
+use crate::codecs::threading;
 use crate::core::{
 	self, CodecPrivate, CodecState, EncodeOut, Frame, Packet, Parameters, Pixel, PixelFormat, State,
 	StreamId, Time, TimeBase, VideoFrame, VideoState,
@@ -90,6 +92,27 @@ pub const DEFAULT_GOP: u32 = 250;
 pub const MAX_BFRAMES: u32 = 8;
 /// Most reference pictures (`-refs`).
 pub const MAX_REFS: u32 = 16;
+/// Most slices per picture (`-slices`).
+pub const MAX_SLICES: u32 = 32;
+/// Fewest macroblock rows per slice that [`auto_slices`] picks.
+const AUTO_SLICE_ROWS: usize = 8;
+/// Most slices [`auto_slices`] picks.
+const AUTO_SLICES: usize = 8;
+
+/// Slices per picture when `-slices` isn't given: one per
+/// [`AUTO_SLICE_ROWS`] macroblock rows, at most [`AUTO_SLICES`] (1080p: 8,
+/// 720p: 5, 480p: 3, below 256 lines: 1).
+///
+/// Each slice boundary costs a little compression (intra and motion
+/// prediction and CABAC contexts restart), so the count is kept low;
+/// eight slices cost about 1-3 % in bit rate at 1080p and let eight
+/// cores work on one picture, which is x264's `--sliced-threads` trade.
+/// The count depends only on the picture size, so the output is
+/// identical whatever `-threads` is.
+pub fn auto_slices(mb_h: usize) -> usize {
+	(mb_h / AUTO_SLICE_ROWS).clamp(1, AUTO_SLICES)
+}
+
 /// IDR pictures use a QP this much lower than P pictures.
 const IP_OFFSET: i32 = 3;
 /// B pictures use a QP this much higher than P pictures.
@@ -148,14 +171,21 @@ pub struct Settings {
 	pub refs: u32,
 	/// Trellis quantisation (CABAC profiles).
 	pub trellis: bool,
+	/// Slices per picture (`-slices`); 0 picks [`auto_slices`] from the
+	/// picture height. Slices are coded in parallel, one per worker
+	/// thread, and the count never depends on the thread count, so the
+	/// output is the same with any `-threads`.
+	pub slices: u32,
 }
 
 impl Settings {
 	/// x264's defaults for a profile.
 	pub fn for_profile(profile: Profile) -> Self {
 		match profile {
-			Profile::Baseline => Self { profile, bframes: 0, refs: 1, trellis: false },
-			Profile::Main | Profile::High => Self { profile, bframes: 3, refs: 3, trellis: true },
+			Profile::Baseline => Self { profile, bframes: 0, refs: 1, trellis: false, slices: 0 },
+			Profile::Main | Profile::High => {
+				Self { profile, bframes: 3, refs: 3, trellis: true, slices: 0 }
+			}
 		}
 	}
 
@@ -173,6 +203,7 @@ impl Settings {
 		self.bframes =
 			if self.profile == Profile::Baseline { 0 } else { self.bframes.min(MAX_BFRAMES) };
 		self.trellis &= self.cabac();
+		self.slices = self.slices.min(MAX_SLICES);
 		self
 	}
 
@@ -398,6 +429,8 @@ pub struct H264EncoderState {
 	queue: VecDeque<Pending>,
 	/// Lowres copy of the last coded I/P picture.
 	anchor_low: Option<Lowres>,
+	/// Lookahead cost memo.
+	costs: lookahead::Costs,
 	inputs: u64,
 	/// Display index of the last IDR picture.
 	idr_index: u64,
@@ -411,6 +444,11 @@ pub struct H264EncoderState {
 	pub last_qp: i32,
 	/// Return each picture's reconstruction (tests).
 	pub keep_recon: bool,
+	/// Macroblock rows of each slice.
+	slice_rows: Vec<std::ops::Range<usize>>,
+	/// Threads that code the slices of a picture (any value gives the
+	/// same bits).
+	pub workers: usize,
 }
 
 impl H264EncoderState {
@@ -452,6 +490,7 @@ impl H264EncoderState {
 			pps: Vec::new(),
 			queue: VecDeque::new(),
 			anchor_low: None,
+			costs: lookahead::Costs::default(),
 			inputs: 0,
 			idr_index: 0,
 			prev_ref_frame_num: 0,
@@ -461,7 +500,16 @@ impl H264EncoderState {
 			rc: RateControl::new(mode, fps, width * height),
 			last_qp: 0,
 			keep_recon: false,
+			slice_rows: Vec::new(),
+			workers: threading::default_threads(),
 		};
+		s.costs.workers = s.workers;
+		let n = match settings.slices {
+			0 => auto_slices(s.mb_h),
+			n => (n as usize).min(s.mb_h),
+		};
+		// Rows split as evenly as possible (x264 `slice_count`).
+		s.slice_rows = (0..n).map(|i| i * s.mb_h / n..(i + 1) * s.mb_h / n).collect();
 		s.sps = nal(7, 3, &s.write_sps(fps));
 		s.pps = nal(8, 3, &s.write_pps());
 		Ok(s)
@@ -640,7 +688,7 @@ impl H264EncoderState {
 	}
 
 	fn push_source(&mut self, src: Source, pts: Option<Time>) -> Result<Vec<CodedPicture>> {
-		let low = Lowres::new(&src);
+		let low = Lowres { id: self.inputs, ..Lowres::new(&src) };
 		self.queue.push_back(Pending { src, low, pts, index: self.inputs });
 		self.inputs += 1;
 		let mut out = Vec::new();
@@ -668,7 +716,7 @@ impl H264EncoderState {
 			|| self
 				.anchor_low
 				.as_ref()
-				.is_some_and(|a| lookahead::is_scenecut(a, &first.low, since_idr, self.gop));
+				.is_some_and(|a| lookahead::is_scenecut(&mut self.costs, a, &first.low, since_idr, self.gop));
 		if force_idr {
 			let Some(p) = self.queue.pop_front() else { return Vec::new() };
 			return vec![self.code_picture(p, SliceKind::I)];
@@ -679,7 +727,8 @@ impl H264EncoderState {
 		n = n.min((self.gop - since_idr) as usize).max(1);
 		for k in 1..n {
 			let idx = (self.queue[k].index - self.idr_index) as u32;
-			if lookahead::is_scenecut(&self.queue[k - 1].low, &self.queue[k].low, idx, self.gop) {
+			let (prev, cur) = (&self.queue[k - 1].low, &self.queue[k].low);
+			if lookahead::is_scenecut(&mut self.costs, prev, cur, idx, self.gop) {
 				n = k;
 				break;
 			}
@@ -688,7 +737,7 @@ impl H264EncoderState {
 			Some(anchor) if n >= 2 => {
 				let mut frames = vec![anchor];
 				frames.extend(self.queue.iter().take(n).map(|p| &p.low));
-				lookahead::decide(&frames, self.settings.bframes as usize).min(n - 1)
+				lookahead::decide(&mut self.costs, &frames, self.settings.bframes as usize).min(n - 1)
 			}
 			_ => 0,
 		};
@@ -741,16 +790,6 @@ impl H264EncoderState {
 		let qp = self.rc.qp(kind);
 		let (l0, l1) = self.ref_lists(kind, poc);
 
-		let mut pic = Picture::new(self.mb_w, self.mb_h);
-		pic.slices.push(SliceFilter { disable: 0, alpha: 0, beta: 0 });
-		let mut w = BitWriter::with_capacity(self.mb_w * self.mb_h * 32);
-		self.write_slice_header(&mut w, kind, is_ref, frame_num, poc, qp, l0.len(), l1.len());
-		let out = if self.settings.cabac() {
-			let states = cabac::init_states(kind == SliceKind::I, 0, qp);
-			SliceOut::Cabac(Box::new(cabac::CabacWriter::new(w, states)))
-		} else {
-			SliceOut::Cavlc(w)
-		};
 		let params = PicParams {
 			kind,
 			l0: l0.iter().map(|r| r.as_ref()).collect(),
@@ -760,18 +799,21 @@ impl H264EncoderState {
 			trellis: self.settings.trellis,
 			max_mv_y: max_mv_y(self.level),
 		};
-		let mut enc = PicEncoder::new(&p.src, &mut pic, params, dequant(), out);
-		enc.encode_slice();
-		let stats = enc.stats;
-		let out = std::mem::replace(&mut enc.out, SliceOut::Cavlc(BitWriter::new()));
-		drop(enc);
-		let rbsp = match out {
-			SliceOut::Cavlc(mut w) => {
-				w.rbsp_trailing();
-				w.finish()
+		let slices = self.code_slices(&p.src, &params, is_ref, frame_num, poc);
+		drop(params);
+		let mut stats = MbStats::default();
+		let mut nals = Vec::with_capacity(slices.len());
+		let mut pic: Option<Picture> = None;
+		for (i, (rows, rbsp, slice_pic, st)) in slices.into_iter().enumerate() {
+			stats.add(&st);
+			nals.push(rbsp);
+			match &mut pic {
+				None => pic = Some(slice_pic),
+				Some(pic) => merge_rows(pic, &slice_pic, rows, i as u32 + 1),
 			}
-			SliceOut::Cabac(cw) => cw.finish(),
-		};
+		}
+		let Some(mut pic) = pic else { unreachable!("a picture has at least one slice") };
+		pic.slices = vec![SliceFilter { disable: 0, alpha: 0, beta: 0 }; nals.len()];
 		deblock_frame(&mut pic);
 
 		let nal_type = if idr { 5 } else { 1 };
@@ -780,17 +822,19 @@ impl H264EncoderState {
 			SliceKind::P => 2,
 			SliceKind::B => 0,
 		};
-		let slice = nal(nal_type, ref_idc, &rbsp);
-		let mut data = Vec::with_capacity(slice.len() + 4);
-		data.extend_from_slice(&(slice.len() as u32).to_be_bytes());
-		data.extend_from_slice(&slice);
+		let mut data = Vec::new();
+		for rbsp in &nals {
+			let slice = nal(nal_type, ref_idc, rbsp);
+			data.extend_from_slice(&(slice.len() as u32).to_be_bytes());
+			data.extend_from_slice(&slice);
+		}
 		self.rc.update(kind, qp, data.len() * 8);
 		self.last_qp = qp;
 
 		let recon = self.keep_recon.then(|| self.crop(&pic));
 		if is_ref {
 			let padded = me::Padded::new(&pic.y);
-			let half = me::HalfPel::new(&padded);
+			let half = me::HalfPel::with_workers(&padded, self.workers);
 			let motion = pic.mbs.iter().map(|m| m.motion()).collect();
 			let r =
 				Reference { id: self.next_id, poc, y: pic.y, cb: pic.cb, cr: pic.cr, padded, half, motion };
@@ -801,6 +845,7 @@ impl H264EncoderState {
 				self.refs.remove(0);
 			}
 			self.prev_ref_frame_num = frame_num;
+			self.costs.prune(p.low.id);
 			self.anchor_low = Some(p.low);
 		}
 		if idr {
@@ -822,6 +867,93 @@ impl H264EncoderState {
 		}
 	}
 
+	/// Codes every slice of a picture, on up to [`Self::workers`]
+	/// threads. Each slice is coded into a picture of its own (macroblocks
+	/// of other slices are unavailable to it anyway, 6.4.8), so the slices
+	/// share nothing mutable and the bits don't depend on the order or the
+	/// thread they run on. Returns, per slice in order: its rows, RBSP,
+	/// picture (only those rows coded) and statistics.
+	fn code_slices(
+		&self,
+		src: &Source,
+		params: &PicParams<'_>,
+		is_ref: bool,
+		frame_num: u32,
+		poc: i32,
+	) -> Vec<(std::ops::Range<usize>, Vec<u8>, Picture, MbStats)> {
+		let code = |i: usize| {
+			let rows = self.slice_rows[i].clone();
+			let mut pic = Picture::new(self.mb_w, self.mb_h);
+			let mut w = BitWriter::with_capacity(self.mb_w * rows.len() * 32);
+			let first_mb = (rows.start * self.mb_w) as u32;
+			self.write_slice_header(
+				&mut w,
+				params.kind,
+				is_ref,
+				frame_num,
+				poc,
+				params.qp,
+				params.l0.len(),
+				params.l1.len(),
+				first_mb,
+			);
+			let out = if self.settings.cabac() {
+				let states = cabac::init_states(params.kind == SliceKind::I, 0, params.qp);
+				SliceOut::Cabac(Box::new(cabac::CabacWriter::new(w, states)))
+			} else {
+				SliceOut::Cavlc(w)
+			};
+			let mut enc = PicEncoder::new(src, &mut pic, params.clone(), dequant(), out);
+			enc.slice_num = i as u32 + 1;
+			enc.encode_rows(rows.clone());
+			let stats = enc.stats;
+			let out = std::mem::replace(&mut enc.out, SliceOut::Cavlc(BitWriter::new()));
+			drop(enc);
+			let rbsp = match out {
+				SliceOut::Cavlc(mut w) => {
+					w.rbsp_trailing();
+					w.finish()
+				}
+				SliceOut::Cabac(cw) => cw.finish(),
+			};
+			(rows, rbsp, pic, stats)
+		};
+		let n = self.slice_rows.len();
+		let workers = self.workers.clamp(1, n);
+		if workers == 1 {
+			return (0..n).map(code).collect();
+		}
+		// Workers take the next slice from a shared counter (FFmpeg
+		// `pthread_slice.c` / x264 sliced threads); results are put back in
+		// slice order.
+		let next = AtomicUsize::new(0);
+		let mut done: Vec<_> = std::thread::scope(|scope| {
+			let take = || {
+				let mut mine = Vec::new();
+				loop {
+					let i = next.fetch_add(1, Ordering::Relaxed);
+					if i >= n {
+						break mine;
+					}
+					mine.push((i, code(i)));
+				}
+			};
+			let handles: Vec<_> = (1..workers).map(|_| scope.spawn(take)).collect();
+			let mut all = take();
+			for h in handles {
+				match h.join() {
+					Ok(v) => all.extend(v),
+					// A worker panicked: re-raise it here (the release
+					// profile aborts on panic anyway).
+					Err(e) => std::panic::resume_unwind(e),
+				}
+			}
+			all
+		});
+		done.sort_by_key(|(i, _)| *i);
+		done.into_iter().map(|(_, r)| r).collect()
+	}
+
 	/// The visible part of a reconstructed picture as packed I420.
 	fn crop(&self, pic: &Picture) -> Vec<u8> {
 		let (w, h) = (self.width as usize, self.height as usize);
@@ -837,7 +969,7 @@ impl H264EncoderState {
 		out
 	}
 
-	/// `slice_header()` (7.3.3) for a single-slice picture.
+	/// `slice_header()` (7.3.3).
 	#[allow(clippy::too_many_arguments)]
 	fn write_slice_header(
 		&self,
@@ -849,9 +981,10 @@ impl H264EncoderState {
 		qp: i32,
 		n0: usize,
 		n1: usize,
+		first_mb: u32,
 	) {
 		let idr = kind == SliceKind::I;
-		w.ue(0); // first_mb_in_slice
+		w.ue(first_mb); // first_mb_in_slice
 		w.ue(match kind {
 			SliceKind::P => 5,
 			SliceKind::B => 6,
@@ -896,6 +1029,21 @@ impl H264EncoderState {
 		w.se(0); // slice_alpha_c0_offset_div2
 		w.se(0); // slice_beta_offset_div2
 	}
+}
+
+/// Copies the macroblock rows `rows` of slice `slice_num`, coded in
+/// `from`, into `to` (samples and macroblock data).
+fn merge_rows(to: &mut Picture, from: &Picture, rows: std::ops::Range<usize>, slice_num: u32) {
+	let copy = |to: &mut Plane, from: &Plane, mb_size: usize| {
+		let (a, b) = (rows.start * mb_size * to.width, rows.end * mb_size * to.width);
+		to.data[a..b].copy_from_slice(&from.data[a..b]);
+	};
+	copy(&mut to.y, &from.y, 16);
+	copy(&mut to.cb, &from.cb, 8);
+	copy(&mut to.cr, &from.cr, 8);
+	let (a, b) = (rows.start * to.mb_w, rows.end * to.mb_w);
+	to.mbs[a..b].copy_from_slice(&from.mbs[a..b]);
+	debug_assert!(to.mbs[a..b].iter().all(|m| m.slice == slice_num));
 }
 
 /// `num_units_in_tick` and `time_scale / 2` for a frame rate, exact for
@@ -983,6 +1131,14 @@ impl H264Encoder {
 	pub fn with_refs(mut self, refs: Option<u32>) -> Self {
 		if let Some(r) = refs {
 			self.settings.refs = r.clamp(1, MAX_REFS);
+		}
+		self
+	}
+
+	/// `-slices`: slices per picture (0 or `None`: [`auto_slices`]).
+	pub fn with_slices(mut self, slices: Option<u32>) -> Self {
+		if let Some(n) = slices {
+			self.settings.slices = n.min(MAX_SLICES);
 		}
 		self
 	}

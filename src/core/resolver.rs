@@ -54,6 +54,12 @@ impl Resolver {
 					| "vp9"
 					| "mpeg2video"
 					| "mpeg1video"
+					| "mpeg4"
+					| "dts"
+					| "truehd"
+					| "mlp"
+					| "wmav1"
+					| "wmav2"
 					| "rawvideo"
 			) || crate::core::Pixel::from_name(codec).is_some()
 	}
@@ -76,6 +82,9 @@ impl Resolver {
 		if let Some(decoder) = crate::codecs::subtitle::BitmapSubtitleDecoder::for_id(id) {
 			return Ok(Box::new(decoder));
 		}
+		if let Some(decoder) = crate::codecs::captions::CaptionDecoder::for_id(id) {
+			return Ok(Box::new(decoder));
+		}
 		Ok(match id {
 			"mp3" | "mp2" | "mp1" => Box::new(mp3::Mp3Decoder::new()),
 			"aac" => Box::new(aac::AacDecoder::new()),
@@ -91,6 +100,12 @@ impl Resolver {
 			"vp8" => Box::new(crate::codecs::vp8::Vp8Decoder::new()),
 			"vp9" => Box::new(vp9::Vp9Decoder::new()),
 			"mpeg2video" | "mpeg1video" => Box::new(crate::codecs::mpeg2::Mpeg2Decoder::new()),
+			"mpeg4" => Box::new(crate::codecs::mpeg4::Mpeg4Decoder::new()),
+			"dts" => Box::new(crate::codecs::dts::DtsDecoder::new()),
+			"truehd" => Box::new(crate::codecs::mlp::MlpDecoder::truehd()),
+			"mlp" => Box::new(crate::codecs::mlp::MlpDecoder::mlp()),
+			"wmav1" => Box::new(crate::codecs::wma::WmaDecoder::v1()),
+			"wmav2" => Box::new(crate::codecs::wma::WmaDecoder::v2()),
 			"mjpeg" | "jpeg" | "jpg" | "png" => Box::new(crate::codecs::image::ImageDecoder::new()),
 			"rawvideo" => Box::new(raw::decoder::Decoder::new(stream.kind)),
 			_ if crate::core::Pixel::from_name(id).is_some() => {

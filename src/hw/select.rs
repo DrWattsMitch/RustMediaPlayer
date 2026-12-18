@@ -57,17 +57,9 @@ impl HwAccel {
 			"none" => Ok(HwAccel::None),
 			"auto" => Ok(HwAccel::Auto),
 			v => match HwBackend::from_name(v) {
-				Some(HwBackend::VulkanVideo) => {
-					Err("-hwaccel vulkan: RMP has no Vulkan Video backend yet".into())
-				}
 				Some(b) => Ok(HwAccel::Backend(b)),
 				None => {
-					let names = BACKENDS
-						.iter()
-						.filter(|b| **b != HwBackend::VulkanVideo)
-						.map(|b| b.name())
-						.collect::<Vec<_>>()
-						.join(", ");
+					let names = BACKENDS.iter().map(|b| b.name()).collect::<Vec<_>>().join(", ");
 					let what = if FFMPEG_ONLY.contains(&v) { "not supported by RMP" } else { "unknown" };
 					Err(format!("-hwaccel {v}: {what} (use none, auto, {names})"))
 				}
@@ -341,7 +333,7 @@ mod tests {
 		assert_eq!(HwAccel::parse("vaapi"), Ok(HwAccel::Backend(HwBackend::Vaapi)));
 		assert_eq!(HwAccel::parse("d3d11va"), Ok(HwAccel::Backend(HwBackend::D3d11va)));
 		assert_eq!(HwAccel::parse("mediacodec"), Ok(HwAccel::Backend(HwBackend::MediaCodec)));
-		assert!(HwAccel::parse("vulkan").unwrap_err().contains("no Vulkan Video backend"));
+		assert_eq!(HwAccel::parse("vulkan"), Ok(HwAccel::Backend(HwBackend::VulkanVideo)));
 		assert!(HwAccel::parse("cuda").unwrap_err().contains("not supported by RMP"));
 		assert!(HwAccel::parse("mock").unwrap_err().contains("unknown"));
 		assert_eq!(HwAccel::default(), HwAccel::None);
@@ -413,6 +405,7 @@ mod tests {
 	/// `-hwaccel` through the whole pipeline: the hardware decoder's frames
 	/// are read back, filtered and encoded exactly as software ones.
 	#[test]
+	#[cfg_attr(target_os = "wasi", ignore = "WASI has no current directory")]
 	fn transcode_decodes_on_the_chosen_device() {
 		let dir = tempfile::tempdir().unwrap();
 		let input = fixture("mp4/h264_cavlc_baseline.mp4");

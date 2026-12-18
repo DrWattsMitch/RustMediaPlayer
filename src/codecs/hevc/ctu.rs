@@ -9,7 +9,8 @@ pub use super::cabac::Contexts;
 use super::intra;
 use super::mc;
 use super::picture::{
-	Frame, FrameRef, MvField, PF_BI, PF_INTRA, PF_L0, PF_L1, Plane, RefInfo, RefPic,
+	Frame, FrameRef, MvField, PF_BI, PF_INTRA, PF_L0, PF_L1, Pixel, Plane, RefInfo, RefPic, Samples,
+	px,
 };
 use super::ps::{Layout, Pps, Sps};
 use super::slice::{SliceHeader, SliceType};
@@ -86,8 +87,8 @@ pub struct PicState {
 	pub motion_published: usize,
 	/// Per component: the deblocked rows SAO reads around its band, and
 	/// the last such row of the band done before (with its row number).
-	pub sao_band: [Vec<u16>; 3],
-	pub sao_last: [Vec<u16>; 3],
+	pub sao_band: [Samples; 3],
+	pub sao_last: [Samples; 3],
 	pub sao_last_row: [Option<usize>; 3],
 	/// Where finished rows are published for other picture jobs.
 	pub out: Option<Arc<RefPic>>,
@@ -97,6 +98,9 @@ pub struct PicState {
 	/// The planes started mid-grey (otherwise each CTB is filled as its
 	/// decoding starts).
 	pub filled: bool,
+	/// CTB rows already filled mid-grey as a whole (see
+	/// [`PicState::prepare_ctb`]).
+	row_filled: Vec<bool>,
 }
 
 impl PicState {
@@ -145,12 +149,13 @@ impl PicState {
 			rows_deblocked: 0,
 			rows_final: 0,
 			motion_published: 0,
-			sao_band: [Vec::new(), Vec::new(), Vec::new()],
-			sao_last: [Vec::new(), Vec::new(), Vec::new()],
+			sao_band: std::array::from_fn(|_| Samples::U16(Vec::new())),
+			sao_last: std::array::from_fn(|_| Samples::U16(Vec::new())),
 			sao_last_row: [None; 3],
 			out: None,
 			workspace: false,
 			filled,
+			row_filled: vec![false; sps.ctb_height as usize],
 			sps,
 			pps,
 			layout,
@@ -167,7 +172,30 @@ impl PicState {
 		}
 		let cw = self.sps.ctb_width as usize;
 		let log2 = self.sps.log2_ctb_size;
-		let (x0, y0) = ((rs % cw) << log2, (rs / cw) << log2);
+		let cy = rs / cw;
+		if self.row_filled.get(cy) == Some(&true) {
+			return;
+		}
+		if rs.is_multiple_of(cw) && self.ctb_addr[cy * cw..(cy + 1) * cw].iter().all(|&a| a == u32::MAX)
+		{
+			// The first CTB of a row nothing has been decoded in yet (the
+			// usual raster order): fill the whole band in one go. Every CTB
+			// of the row gets the same fill before it decodes either way, and
+			// nothing else writes these rows before the row is decoded.
+			self.row_filled[cy] = true;
+			let mid = 1u16 << (self.sps.bit_depth - 1);
+			let y0 = cy << log2;
+			let y1 = (y0 + (1 << log2)).min(self.sps.height as usize);
+			for c in 0..self.sps.num_comps() {
+				let vs = self.sps.vshift[c] as usize;
+				let p = &mut self.planes[c];
+				let (a, b) =
+					(p.idx(0, (y0 >> vs) as isize), p.idx(p.width as isize, ((y1 >> vs) - 1) as isize));
+				p.fill(a..b, mid);
+			}
+			return;
+		}
+		let (x0, y0) = ((rs % cw) << log2, cy << log2);
 		let x1 = (x0 + (1 << log2)).min(self.sps.width as usize);
 		let y1 = (y0 + (1 << log2)).min(self.sps.height as usize);
 		let mid = 1u16 << (self.sps.bit_depth - 1);
@@ -176,7 +204,7 @@ impl PicState {
 			let p = &mut self.planes[c];
 			for y in y0 >> vs..y1 >> vs {
 				let at = p.idx(0, y as isize);
-				p.data[at + (x0 >> hs)..at + (x1 >> hs)].fill(mid);
+				p.fill(at + (x0 >> hs)..at + (x1 >> hs), mid);
 			}
 		}
 	}
@@ -1136,7 +1164,7 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 			for y in 0..h {
 				let at = plane.idx(px as isize, py as isize + y as isize);
 				for x in 0..w {
-					plane.data[at + x] = (br.bits(pbd) << (bd - pbd)) as u16;
+					plane.set(at + x, (br.bits(pbd) << (bd - pbd)) as u16);
 				}
 			}
 		}
@@ -1518,18 +1546,20 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 		let plane = &mut self.pic.planes[c];
 		let at = plane.idx(x0 as isize, y0 as isize);
 		let s = plane.stride;
-		if crate::simd::enabled() {
-			// Rows are padded on the right, so a 4-wide block may read (and
-			// rewrite unchanged) 4 samples past its end.
-			super::simd::add_residual(&mut plane.data, s, at, &coeffs[..], n, max_v);
-			return;
-		}
-		for y in 0..n {
-			let row = &mut plane.data[at + y * s..at + y * s + n];
-			for (d, &r) in row.iter_mut().zip(&coeffs[y * n..y * n + n]) {
-				*d = (i32::from(*d) + r).clamp(0, max_v) as u16;
+		px!(mut plane, d => {
+			if crate::simd::enabled() {
+				// Rows are padded on the right, so a 4-wide block may read (and
+				// rewrite unchanged) 4 samples past its end.
+				super::simd::add_residual(&mut d[..], s, at, &coeffs[..], n, max_v);
+				return;
 			}
-		}
+			for y in 0..n {
+				let row = &mut d[at + y * s..at + y * s + n];
+				for (d, &r) in row.iter_mut().zip(&coeffs[y * n..y * n + n]) {
+					*d = Pixel::px((d.get() + r).clamp(0, max_v));
+				}
+			}
+		})
 	}
 
 	/// Intra prediction of one transform block (component coordinates).
@@ -1917,10 +1947,10 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 			let s = plane.stride;
 			if (max_x | max_y) == 0 {
 				let v = transform::idct_dc_value(coeffs[0], bit_depth);
-				super::simd::dc_add(&mut plane.data, s, at, n, v, max_v);
+				px!(mut plane, d => super::simd::dc_add(&mut d[..], s, at, n, v, max_v));
 			} else {
 				let (a, b) = self.tr16.split_at_mut(32 * 32);
-				super::simd::idct16_add(
+				px!(mut plane, d => super::simd::idct16_add(
 					&coeffs[..],
 					n,
 					max_x,
@@ -1928,11 +1958,11 @@ impl<'a, 'b> SliceDecoder<'a, 'b> {
 					bit_depth,
 					a,
 					b,
-					&mut plane.data,
+					&mut d[..],
 					s,
 					at,
 					max_v,
-				);
+				));
 			}
 			return;
 		}

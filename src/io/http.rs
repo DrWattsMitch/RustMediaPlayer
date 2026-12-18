@@ -1,9 +1,13 @@
 use crate::Message;
 use crate::io::Io;
 use crate::message::Result;
+#[cfg(feature = "http")]
 use std::io::{Error, Read};
 
+/// `http://` / `https://` input (the `http` feature). Without the
+/// feature, [`HttpIo::open`] refuses every URL.
 pub struct HttpIo {
+	#[cfg(feature = "http")]
 	response: reqwest::blocking::Response,
 	cache: Vec<u8>,
 	cursor: usize,
@@ -11,6 +15,17 @@ pub struct HttpIo {
 }
 
 impl HttpIo {
+	#[cfg(not(feature = "http"))]
+	pub fn open(_url: &str) -> Result<Self> {
+		Err(Message::Unsupported("this build of rmp has no http support (the `http` feature)".into()))
+	}
+
+	#[cfg(not(feature = "http"))]
+	fn fill_to(&mut self, _target: usize) -> Result<()> {
+		Ok(())
+	}
+
+	#[cfg(feature = "http")]
 	pub fn open(url: &str) -> Result<Self> {
 		let map_err = |e| Message::Io(Error::other(format!("{}", e)));
 		let response = reqwest::blocking::get(url).map_err(map_err)?;
@@ -22,6 +37,7 @@ impl HttpIo {
 		Ok(Self { response, cache: Vec::new(), cursor: 0, content_length })
 	}
 
+	#[cfg(feature = "http")]
 	fn fill_to(&mut self, target: usize) -> Result<()> {
 		while self.cache.len() < target {
 			let missing = target - self.cache.len();

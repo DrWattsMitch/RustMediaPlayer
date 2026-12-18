@@ -1,7 +1,11 @@
-//! Direct3D 11 Video (Windows): H.264 through [`rmp::hw::h264`].
+//! Direct3D 11 Video (Windows): H.264 through [`rmp::hw::h264`]; HEVC
+//! (Main, Main 10), VP9 (profiles 0 and 2) and AV1 (Main) through
+//! [`rmp::hw::hevc`], [`rmp::hw::vp9`] and [`rmp::hw::av1`], with the DXVA
+//! structures of [`crate::dxva`].
 //!
-//! FFmpeg: `hwcontext_d3d11va.c`, `dxva2.c`, `dxva2_h264.c`. Pictures are
-//! decoded into one `D3D11_BIND_DECODER` NV12 texture array; a frame is a
+//! FFmpeg: `hwcontext_d3d11va.c`, `dxva2.c`, `dxva2_h264.c`,
+//! `dxva2_hevc.c`, `dxva2_vp9.c`, `dxva2_av1.c`. Pictures are decoded into
+//! one `D3D11_BIND_DECODER` NV12 (P010 at 10 bits) texture array; a frame is a
 //! slice of it ([`NativeSurface::D3d11Texture`]). The array is also
 //! created with `D3D11_BIND_SHADER_RESOURCE` when the driver allows it, so
 //! a renderer on the same device can sample planes directly.
@@ -14,17 +18,25 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use rmp::codecs::h264::params::Sps;
-use rmp::core::{Keyframe, Pixel, PixelFormat, VideoFrame};
+use rmp::core::{FrameBuffer, Keyframe, Pixel, PixelFormat, PlaneRef, VideoFrame};
+use rmp::hw::accel::{AccelSequence, AccelSession};
+use rmp::hw::av1::{Av1Accel, Av1AccelDecoder, Av1Picture};
 use rmp::hw::h264::{H264Accel, H264AccelDecoder, H264Picture, config_sps, probe_sps};
+use rmp::hw::hevc::{HevcAccel, HevcAccelDecoder, HevcPicture};
+use rmp::hw::vp9::{Vp9Accel, Vp9AccelDecoder, Vp9Picture};
 use rmp::hw::{
-	GpuTexture, HwBackend, HwCodec, HwDecoder, HwDevice, HwStreamConfig, NativeSurface, RawHandle,
-	Slot, SurfaceFormat,
+	ChromaFormat, GpuTexture, HwBackend, HwCodec, HwDecoder, HwDevice, HwStreamConfig, NativeSurface,
+	RawHandle, Slot, SurfaceFormat,
 };
 use rmp::{Message, Result};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+	DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+};
+
+use crate::dxva::{self as dx, Pod};
 use windows::core::{GUID, Interface};
 
 fn unsupported(msg: impl Into<String>) -> Message {
@@ -196,17 +208,19 @@ impl D3d11vaDevice {
 		})
 	}
 
-	fn has_h264(&self) -> bool {
+	/// The GPU has a decoder for `profile` writing `format`.
+	fn has_profile(&self, profile: GUID, format: DXGI_FORMAT) -> bool {
 		let video = &self.device.video;
 		// SAFETY: plain queries.
 		unsafe {
 			let n = video.GetVideoDecoderProfileCount();
-			(0..n).any(|i| {
-				video.GetVideoDecoderProfile(i).is_ok_and(|g| g == D3D11_DECODER_PROFILE_H264_VLD_NOFGT)
-			}) && video
-				.CheckVideoDecoderFormat(&D3D11_DECODER_PROFILE_H264_VLD_NOFGT, DXGI_FORMAT_NV12)
-				.is_ok_and(|b| b.as_bool())
+			(0..n).any(|i| video.GetVideoDecoderProfile(i).is_ok_and(|g| g == profile))
+				&& video.CheckVideoDecoderFormat(&profile, format).is_ok_and(|b| b.as_bool())
 		}
+	}
+
+	fn has_h264(&self) -> bool {
+		self.has_profile(D3D11_DECODER_PROFILE_H264_VLD_NOFGT, DXGI_FORMAT_NV12)
 	}
 
 	fn check_sps(&self, sps: &Sps) -> Result<()> {
@@ -221,37 +235,160 @@ impl D3d11vaDevice {
 		if !self.has_h264() {
 			return Err(unsupported("the GPU has no H.264 (VLD, no FGT) decoder"));
 		}
-		self.short_config(sps.mb_width * 16, sps.mb_height * 16).map(|_| ())
+		let kind =
+			DecoderKind { profile: D3D11_DECODER_PROFILE_H264_VLD_NOFGT, format: DXGI_FORMAT_NV12 };
+		self.config(kind, sps.mb_width * 16, sps.mb_height * 16).map(|_| ())
 	}
 
-	fn desc(width: u32, height: u32) -> D3D11_VIDEO_DECODER_DESC {
+	/// The decoder profile and output format for a sequence.
+	fn kind_of(seq: &AccelSequence) -> Result<DecoderKind> {
+		let ten = seq.bit_depth > 8;
+		let format = if ten { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
+		let profile = match (seq.codec, seq.profile, seq.bit_depth) {
+			_ if seq.chroma != ChromaFormat::Yuv420 || seq.bit_depth > 10 => None,
+			(HwCodec::Hevc, 1 | 3, 8) => Some(D3D11_DECODER_PROFILE_HEVC_VLD_MAIN),
+			(HwCodec::Hevc, 2, _) => Some(D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10),
+			(HwCodec::Vp9, 0, 8) => Some(D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0),
+			(HwCodec::Vp9, 2, 10) => Some(D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2),
+			(HwCodec::Av1, 0, _) => Some(D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0),
+			_ => None,
+		};
+		profile.map(|profile| DecoderKind { profile, format }).ok_or_else(|| {
+			unsupported(format!(
+				"d3d11va has no {} profile {} decoder at {} bits",
+				seq.codec.id(),
+				seq.profile,
+				seq.bit_depth
+			))
+		})
+	}
+
+	fn check_sequence(&self, seq: &AccelSequence) -> Result<DecoderKind> {
+		let kind = Self::kind_of(seq)?;
+		if !self.has_profile(kind.profile, kind.format) {
+			return Err(unsupported(format!(
+				"the GPU has no {} profile {} ({}-bit) decoder",
+				seq.codec.id(),
+				seq.profile,
+				seq.bit_depth
+			)));
+		}
+		self.config(kind, seq.coded_width, seq.coded_height)?;
+		Ok(kind)
+	}
+
+	fn desc(kind: DecoderKind, width: u32, height: u32) -> D3D11_VIDEO_DECODER_DESC {
 		D3D11_VIDEO_DECODER_DESC {
-			Guid: D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+			Guid: kind.profile,
 			SampleWidth: width,
 			SampleHeight: height,
-			OutputFormat: DXGI_FORMAT_NV12,
+			OutputFormat: kind.format,
 		}
 	}
 
 	/// A configuration with the short slice format and no encryption.
-	fn short_config(&self, width: u32, height: u32) -> Result<D3D11_VIDEO_DECODER_CONFIG> {
+	fn config(
+		&self,
+		kind: DecoderKind,
+		width: u32,
+		height: u32,
+	) -> Result<D3D11_VIDEO_DECODER_CONFIG> {
 		let video = &self.device.video;
-		let desc = Self::desc(width, height);
+		let desc = Self::desc(kind, width, height);
 		// SAFETY: `desc` is valid for the calls; `cfg` is an out-parameter.
 		unsafe {
 			let n = video.GetVideoDecoderConfigCount(&desc).map_err(win("GetVideoDecoderConfigCount"))?;
+			// H.264 and HEVC take short slices (ConfigBitstreamRaw 2);
+			// VP9 and AV1 have only one bitstream format (1).
+			let raw = |r: u32| {
+				if kind.profile == D3D11_DECODER_PROFILE_H264_VLD_NOFGT
+					|| kind.profile == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN
+					|| kind.profile == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10
+				{
+					r == 2
+				} else {
+					r == 1 || r == 2
+				}
+			};
 			for i in 0..n {
 				let mut cfg = D3D11_VIDEO_DECODER_CONFIG::default();
 				if video.GetVideoDecoderConfig(&desc, i, &mut cfg).is_ok()
-					&& cfg.ConfigBitstreamRaw == 2
+					&& raw(cfg.ConfigBitstreamRaw)
 					&& cfg.guidConfigBitstreamEncryption == DXVA_NO_ENCRYPT
 				{
 					return Ok(cfg);
 				}
 			}
 		}
-		Err(unsupported(format!("no short-slice H.264 decoder configuration for {width}x{height}")))
+		Err(unsupported(format!("no usable decoder configuration for {width}x{height}")))
 	}
+
+	/// Creates the texture array, its output views and the decoder.
+	fn session(
+		&self,
+		kind: DecoderKind,
+		(w, h): (u32, u32),
+		count: usize,
+		crop: [u32; 4],
+	) -> Result<Session> {
+		let cfg = self.config(kind, w, h)?;
+		let dev = self.device.clone();
+		let mut desc = D3D11_TEXTURE2D_DESC {
+			Width: w,
+			Height: h,
+			MipLevels: 1,
+			ArraySize: count as u32,
+			Format: kind.format,
+			SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+			Usage: D3D11_USAGE_DEFAULT,
+			BindFlags: (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+			CPUAccessFlags: 0,
+			MiscFlags: 0,
+		};
+		let mut texture = None;
+		// SAFETY: valid descriptor; some drivers refuse shader-resource
+		// decoder arrays, so retry with decoder binding only.
+		let made = unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut texture)) };
+		if made.is_err() {
+			desc.BindFlags = D3D11_BIND_DECODER.0 as u32;
+			// SAFETY: as above.
+			unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+				.map_err(win("CreateTexture2D"))?;
+		}
+		let texture = texture.ok_or_else(|| unsupported("no texture"))?;
+		let mut views = Vec::with_capacity(count);
+		for i in 0..count as u32 {
+			let view_desc = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
+				DecodeProfile: kind.profile,
+				ViewDimension: D3D11_VDOV_DIMENSION_TEXTURE2D,
+				Anonymous: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC_0 {
+					Texture2D: D3D11_TEX2D_VDOV { ArraySlice: i },
+				},
+			};
+			let mut view = None;
+			// SAFETY: slice `i` of the texture just created.
+			unsafe { dev.video.CreateVideoDecoderOutputView(&texture, &view_desc, Some(&mut view)) }
+				.map_err(win("CreateVideoDecoderOutputView"))?;
+			views.push(view.ok_or_else(|| unsupported("no output view"))?);
+		}
+		let decoder_desc = Self::desc(kind, w, h);
+		// SAFETY: descriptor and config come from the device's own lists.
+		let decoder = unsafe { dev.video.CreateVideoDecoder(&decoder_desc, &cfg) }
+			.map_err(win("CreateVideoDecoder"))?;
+		let format =
+			if kind.format == DXGI_FORMAT_P010 { SurfaceFormat::P010 } else { SurfaceFormat::Nv12 };
+		Ok(Session {
+			decoder,
+			surfaces: Arc::new(Surfaces { device: dev, texture, views, crop, format }),
+		})
+	}
+}
+
+/// A decoder profile and the texture format it writes.
+#[derive(Clone, Copy)]
+struct DecoderKind {
+	profile: GUID,
+	format: DXGI_FORMAT,
 }
 
 impl HwDevice for D3d11vaDevice {
@@ -264,22 +401,51 @@ impl HwDevice for D3d11vaDevice {
 	}
 
 	fn probe(&self, config: &HwStreamConfig) -> Result<()> {
-		if config.codec != HwCodec::H264 {
-			return Err(unsupported(format!(
-				"the d3d11va backend decodes h264 only (not {})",
-				config.codec.id()
-			)));
-		}
-		match config_sps(config) {
-			Some(sps) => self.check_sps(&sps),
-			None if self.has_h264() => Ok(()),
-			None => Err(unsupported("the GPU has no H.264 decoder")),
+		let probe_seq = |seq: &AccelSequence| self.check_sequence(seq).map(|_| ());
+		// Without the sequence in the container, what the stream config
+		// says (profile, depth) is checked now and the rest on arrival.
+		let from_config = |codec: HwCodec, profile: u32| {
+			probe_seq(&AccelSequence {
+				codec,
+				profile,
+				bit_depth: config.bit_depth.max(8),
+				chroma: config.chroma,
+				coded_width: 64,
+				coded_height: 64,
+				crop: [0, 0, 64, 64],
+				surfaces: 1,
+			})
+		};
+		match config.codec {
+			HwCodec::H264 => match config_sps(config) {
+				Some(sps) => self.check_sps(&sps),
+				None if self.has_h264() => Ok(()),
+				None => Err(unsupported("the GPU has no H.264 decoder")),
+			},
+			HwCodec::Hevc => rmp::hw::hevc::probe_config(config, probe_seq),
+			HwCodec::Vp9 => {
+				rmp::hw::vp9::probe_config(config)?;
+				from_config(HwCodec::Vp9, if config.bit_depth > 8 { 2 } else { 0 })
+			}
+			HwCodec::Av1 => {
+				rmp::hw::av1::probe_config(config)?;
+				from_config(HwCodec::Av1, 0)
+			}
+			HwCodec::Vp8 => Err(unsupported("the d3d11va backend does not decode vp8")),
 		}
 	}
 
 	fn open(&self, config: &HwStreamConfig) -> Result<Box<dyn HwDecoder>> {
-		let accel = D3dH264 { device: self.clone(), session: None, feedback: 0 };
-		Ok(Box::new(H264AccelDecoder::new(accel, config)?))
+		Ok(match config.codec {
+			HwCodec::H264 => {
+				let accel = D3dH264 { device: self.clone(), session: None, feedback: 0 };
+				Box::new(H264AccelDecoder::new(accel, config)?)
+			}
+			HwCodec::Hevc => Box::new(HevcAccelDecoder::new(D3dAccel::new(self.clone()), config)?),
+			HwCodec::Vp9 => Box::new(Vp9AccelDecoder::new(D3dAccel::new(self.clone()), config)?),
+			HwCodec::Av1 => Box::new(Av1AccelDecoder::new(D3dAccel::new(self.clone()), config)?),
+			HwCodec::Vp8 => return Err(unsupported("the d3d11va backend does not decode vp8")),
+		})
 	}
 }
 
@@ -288,8 +454,9 @@ struct Surfaces {
 	device: Arc<Device>,
 	texture: ID3D11Texture2D,
 	views: Vec<ID3D11VideoDecoderOutputView>,
-	/// Visible area: x, y, width, height.
+	/// Visible area of the sequence: x, y, width, height.
 	crop: [u32; 4],
+	format: SurfaceFormat,
 }
 
 // SAFETY: D3D11 resources and views are free-threaded objects.
@@ -304,16 +471,168 @@ struct Session {
 // SAFETY: as for `Device`.
 unsafe impl Send for Session {}
 
-struct D3dH264 {
+impl Session {
+	fn texture(&self, slot: &Slot, crop: [u32; 4]) -> Arc<dyn GpuTexture> {
+		Arc::new(D3dTexture {
+			surfaces: self.surfaces.clone(),
+			index: slot.index(),
+			crop,
+			_slot: slot.clone(),
+		})
+	}
+
+	/// Decodes one picture into `target` from `(type, bytes, NumMBsInBuffer)`
+	/// buffers.
+	fn submit(
+		&self,
+		target: &Slot,
+		buffers: &[(D3D11_VIDEO_DECODER_BUFFER_TYPE, &[u8], u32)],
+	) -> Result<()> {
+		let dev = &self.surfaces.device;
+		let _guard = dev.lock.lock().map_err(|_| Message::Codec("d3d11va lock poisoned"))?;
+		let ctx = &dev.video_context;
+		let decoder = &self.decoder;
+		let view = &self.surfaces.views[target.index() as usize];
+		// The decoder may still be busy with a previous frame (E_PENDING).
+		let mut tries = 0;
+		loop {
+			// SAFETY: decoder and view belong to this session.
+			match unsafe { ctx.DecoderBeginFrame(decoder, view, 0, None) } {
+				Ok(()) => break,
+				Err(e) if e.code() == E_PENDING && tries < 50 => {
+					tries += 1;
+					std::thread::sleep(std::time::Duration::from_millis(2));
+				}
+				Err(e) => return Err(win("DecoderBeginFrame")(e)),
+			}
+		}
+		let result = (|| {
+			let mut descs = Vec::with_capacity(buffers.len());
+			for &(kind, data, mbs) in buffers {
+				// SAFETY: inside the frame begun above.
+				let size = unsafe { fill_buffer(ctx, decoder, kind, data)? };
+				descs.push(D3D11_VIDEO_DECODER_BUFFER_DESC {
+					BufferType: kind,
+					DataSize: size,
+					NumMBsInBuffer: mbs,
+					..Default::default()
+				});
+			}
+			// SAFETY: the buffers filled above.
+			unsafe { ctx.SubmitDecoderBuffers(decoder, &descs) }.map_err(win("SubmitDecoderBuffers"))
+		})();
+		// SAFETY: closes the frame begun above.
+		let ended = unsafe { ctx.DecoderEndFrame(decoder) }.map_err(win("DecoderEndFrame"));
+		result.and(ended)
+	}
+}
+
+/// The [`AccelSession`] backend for HEVC, VP9 and AV1.
+struct D3dAccel {
 	device: D3d11vaDevice,
 	session: Option<Session>,
 	feedback: u32,
 }
 
-impl D3dH264 {
-	fn dev(&self) -> &Arc<Device> {
-		&self.device.device
+impl D3dAccel {
+	fn new(device: D3d11vaDevice) -> Self {
+		Self { device, session: None, feedback: 0 }
 	}
+
+	fn next(&mut self) -> Result<(&Session, u32)> {
+		self.feedback = self.feedback.wrapping_add(1).max(1);
+		let session = self.session.as_ref().ok_or(Message::Codec("d3d11va decode before configure"))?;
+		Ok((session, self.feedback))
+	}
+}
+
+impl AccelSession for D3dAccel {
+	fn backend(&self) -> HwBackend {
+		HwBackend::D3d11va
+	}
+
+	fn probe(&self, seq: &AccelSequence) -> Result<()> {
+		self.device.check_sequence(seq).map(|_| ())
+	}
+
+	fn configure(&mut self, seq: &AccelSequence) -> Result<()> {
+		self.session = None;
+		let kind = self.device.check_sequence(seq)?;
+		self.session = Some(self.device.session(
+			kind,
+			(seq.coded_width, seq.coded_height),
+			seq.surfaces,
+			seq.crop,
+		)?);
+		Ok(())
+	}
+
+	fn export(&mut self, slot: &Slot, crop: [u32; 4]) -> Result<Arc<dyn GpuTexture>> {
+		let session = self.session.as_ref().ok_or(Message::Codec("d3d11va export before configure"))?;
+		Ok(session.texture(slot, crop))
+	}
+
+	fn surface_format(&self) -> SurfaceFormat {
+		self.session.as_ref().map_or(SurfaceFormat::Nv12, |s| s.surfaces.format)
+	}
+}
+
+impl HevcAccel for D3dAccel {
+	fn decode_hevc(&mut self, pic: &HevcPicture<'_>) -> Result<()> {
+		let (session, feedback) = self.next()?;
+		let pp = dx::hevc_picture_params(pic, feedback);
+		let qm = dx::hevc_qmatrix(pic);
+		let (bitstream, slices) = dx::annex_b(pic.slices.iter().map(|s| s.nal));
+		let slice_bytes = dx::bytes_of_slice(&slices);
+		let mut buffers = vec![(D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, pp.bytes(), 0)];
+		if pic.scaling.is_some() {
+			buffers.push((D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, qm.bytes(), 0));
+		}
+		let n = slices.len() as u32;
+		buffers.push((D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &slice_bytes, n));
+		buffers.push((D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &bitstream, n));
+		session.submit(pic.target, &buffers)
+	}
+}
+
+impl Vp9Accel for D3dAccel {
+	fn decode_vp9(&mut self, pic: &Vp9Picture<'_>) -> Result<()> {
+		let (session, feedback) = self.next()?;
+		let pp = dx::vp9_picture_params(pic, feedback);
+		let (bitstream, slice) = dx::vp9_bitstream(pic);
+		session.submit(
+			pic.target,
+			&[
+				(D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, pp.bytes(), 0),
+				(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, slice.bytes(), 1),
+				(D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &bitstream, 1),
+			],
+		)
+	}
+}
+
+impl Av1Accel for D3dAccel {
+	fn decode_av1(&mut self, pic: &Av1Picture<'_>) -> Result<()> {
+		let (session, feedback) = self.next()?;
+		let pp = dx::av1_picture_params(pic, feedback);
+		let (bitstream, tiles) = dx::av1_bitstream(pic);
+		let tile_bytes = dx::bytes_of_slice(&tiles);
+		let n = tiles.len() as u32;
+		session.submit(
+			pic.target,
+			&[
+				(D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, pp.bytes(), 0),
+				(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &tile_bytes, n),
+				(D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &bitstream, n),
+			],
+		)
+	}
+}
+
+struct D3dH264 {
+	device: D3d11vaDevice,
+	session: Option<Session>,
+	feedback: u32,
 }
 
 /// Copies `data` into a decoder buffer of `kind` and returns its size.
@@ -362,54 +681,11 @@ impl H264Accel for D3dH264 {
 
 	fn configure(&mut self, sps: &Sps, surfaces: usize) -> Result<()> {
 		self.session = None;
-		let (w, h) = (sps.mb_width * 16, sps.mb_height * 16);
-		let cfg = self.device.short_config(w, h)?;
-		let dev = self.dev().clone();
-		let mut desc = D3D11_TEXTURE2D_DESC {
-			Width: w,
-			Height: h,
-			MipLevels: 1,
-			ArraySize: surfaces as u32,
-			Format: DXGI_FORMAT_NV12,
-			SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-			Usage: D3D11_USAGE_DEFAULT,
-			BindFlags: (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-			CPUAccessFlags: 0,
-			MiscFlags: 0,
-		};
-		let mut texture = None;
-		// SAFETY: valid descriptor; some drivers refuse shader-resource
-		// decoder arrays, so retry with decoder binding only.
-		let made = unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut texture)) };
-		if made.is_err() {
-			desc.BindFlags = D3D11_BIND_DECODER.0 as u32;
-			// SAFETY: as above.
-			unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut texture)) }
-				.map_err(win("CreateTexture2D"))?;
-		}
-		let texture = texture.ok_or_else(|| unsupported("no texture"))?;
-		let mut views = Vec::with_capacity(surfaces);
-		for i in 0..surfaces as u32 {
-			let view_desc = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
-				DecodeProfile: D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
-				ViewDimension: D3D11_VDOV_DIMENSION_TEXTURE2D,
-				Anonymous: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC_0 {
-					Texture2D: D3D11_TEX2D_VDOV { ArraySlice: i },
-				},
-			};
-			let mut view = None;
-			// SAFETY: slice `i` of the texture just created.
-			unsafe { dev.video.CreateVideoDecoderOutputView(&texture, &view_desc, Some(&mut view)) }
-				.map_err(win("CreateVideoDecoderOutputView"))?;
-			views.push(view.ok_or_else(|| unsupported("no output view"))?);
-		}
-		let decoder_desc = D3d11vaDevice::desc(w, h);
-		// SAFETY: descriptor and config come from the device's own lists.
-		let decoder = unsafe { dev.video.CreateVideoDecoder(&decoder_desc, &cfg) }
-			.map_err(win("CreateVideoDecoder"))?;
+		let kind =
+			DecoderKind { profile: D3D11_DECODER_PROFILE_H264_VLD_NOFGT, format: DXGI_FORMAT_NV12 };
 		let crop = [sps.crop[0], sps.crop[2], sps.width(), sps.height()];
-		self.session =
-			Some(Session { decoder, surfaces: Arc::new(Surfaces { device: dev, texture, views, crop }) });
+		let size = (sps.mb_width * 16, sps.mb_height * 16);
+		self.session = Some(self.device.session(kind, size, surfaces, crop)?);
 		Ok(())
 	}
 
@@ -502,78 +778,21 @@ impl H264Accel for D3dH264 {
 		}
 		let slice_bytes: Vec<u8> = slices.iter().flat_map(|s| bytes_of(s).to_vec()).collect();
 
-		let dev = self.dev().clone();
-		let _guard = dev.lock.lock().map_err(|_| Message::Codec("d3d11va lock poisoned"))?;
-		let ctx = &dev.video_context;
-		let decoder = &session.decoder;
-		let view = &session.surfaces.views[pic.target.index() as usize];
-		// The decoder may still be busy with a previous frame (E_PENDING).
-		let mut tries = 0;
-		loop {
-			// SAFETY: decoder and view belong to this session.
-			match unsafe { ctx.DecoderBeginFrame(decoder, view, 0, None) } {
-				Ok(()) => break,
-				Err(e) if e.code() == E_PENDING && tries < 50 => {
-					tries += 1;
-					std::thread::sleep(std::time::Duration::from_millis(2));
-				}
-				Err(e) => return Err(win("DecoderBeginFrame")(e)),
-			}
-		}
-		let result = (|| {
-			// SAFETY: inside the frame begun above.
-			let sizes = unsafe {
-				[
-					fill_buffer(ctx, decoder, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, bytes_of(&pp))?,
-					fill_buffer(
-						ctx,
-						decoder,
-						D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX,
-						bytes_of(&qm),
-					)?,
-					fill_buffer(ctx, decoder, D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &slice_bytes)?,
-					fill_buffer(ctx, decoder, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &bitstream)?,
-				]
-			};
-			let kinds = [
-				D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS,
-				D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX,
-				D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL,
-				D3D11_VIDEO_DECODER_BUFFER_BITSTREAM,
-			];
-			let descs: Vec<D3D11_VIDEO_DECODER_BUFFER_DESC> = kinds
-				.iter()
-				.zip(sizes)
-				.map(|(&kind, size)| {
-					let mut d = D3D11_VIDEO_DECODER_BUFFER_DESC {
-						BufferType: kind,
-						DataSize: size,
-						..Default::default()
-					};
-					if kind == D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL {
-						d.NumMBsInBuffer = sps.mb_width * sps.mb_height;
-					}
-					if kind == D3D11_VIDEO_DECODER_BUFFER_BITSTREAM {
-						d.NumMBsInBuffer = sps.mb_width * sps.mb_height;
-					}
-					d
-				})
-				.collect();
-			// SAFETY: the four buffers filled above.
-			unsafe { ctx.SubmitDecoderBuffers(decoder, &descs) }.map_err(win("SubmitDecoderBuffers"))
-		})();
-		// SAFETY: closes the frame begun above.
-		let ended = unsafe { ctx.DecoderEndFrame(decoder) }.map_err(win("DecoderEndFrame"));
-		result.and(ended)
+		let mbs = sps.mb_width * sps.mb_height;
+		session.submit(
+			pic.target,
+			&[
+				(D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, bytes_of(&pp), 0),
+				(D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, bytes_of(&qm), 0),
+				(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &slice_bytes, mbs),
+				(D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &bitstream, mbs),
+			],
+		)
 	}
 
 	fn export(&mut self, slot: &Slot) -> Result<Arc<dyn GpuTexture>> {
 		let session = self.session.as_ref().ok_or(Message::Codec("d3d11va export before configure"))?;
-		Ok(Arc::new(D3dTexture {
-			surfaces: session.surfaces.clone(),
-			index: slot.index(),
-			_slot: slot.clone(),
-		}))
+		Ok(session.texture(slot, session.surfaces.crop))
 	}
 
 	fn surface_format(&self) -> SurfaceFormat {
@@ -585,6 +804,9 @@ impl H264Accel for D3dH264 {
 struct D3dTexture {
 	surfaces: Arc<Surfaces>,
 	index: u32,
+	/// The picture's visible area (VP9/AV1 frames can be smaller than the
+	/// array).
+	crop: [u32; 4],
 	_slot: Slot,
 }
 
@@ -635,26 +857,70 @@ impl GpuTexture for D3dTexture {
 			);
 			dev.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(win("Map"))?;
 		}
-		let [x, y, w, h] = self.surfaces.crop.map(|v| v as usize);
 		let pitch = mapped.RowPitch as usize;
 		let rows = desc.Height as usize;
-		// SAFETY: a mapped NV12 staging texture is `pitch * rows * 3 / 2`
-		// bytes (luma rows, then the interleaved chroma rows).
+		let p010 = self.surfaces.format == SurfaceFormat::P010;
+		// SAFETY: a mapped NV12 / P010 staging texture is
+		// `pitch * rows * 3 / 2` bytes (luma rows, then the interleaved
+		// chroma rows).
 		let bytes =
 			unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, pitch * rows * 3 / 2) };
-		let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-		let mut out = Vec::with_capacity(w * h + 2 * cw * ch);
-		for r in y..y + h {
-			out.extend_from_slice(&bytes[r * pitch + x..r * pitch + x + w]);
-		}
-		let uv = &bytes[pitch * rows..];
-		for r in y / 2..y / 2 + ch {
-			let at = r * pitch + (x & !1);
-			out.extend_from_slice(&uv[at..at + 2 * cw]);
-		}
+		let frame = nv12_or_p010(bytes, pitch, rows, self.crop, p010);
 		// SAFETY: matches the Map above.
 		unsafe { dev.context.Unmap(&staging, 0) };
-		let pixel = Pixel::new(PixelFormat::NV12, 8).expect("nv12");
-		Ok(VideoFrame::from_packed(out, w as u32, h as u32, pixel, Keyframe::Key, None))
+		frame
 	}
+}
+
+/// Copies the visible part of a mapped NV12 / P010 texture into a frame
+/// (NV12, or 10-bit planar 4:2:0 for P010).
+fn nv12_or_p010(
+	bytes: &[u8],
+	pitch: usize,
+	rows: usize,
+	crop: [u32; 4],
+	p010: bool,
+) -> Result<VideoFrame> {
+	let [x, y, w, h] = crop.map(|v| v as usize);
+	let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+	let px = if p010 { 2 } else { 1 };
+	let row = |plane: &[u8], r: usize, x0: usize, n: usize| -> Result<Vec<u8>> {
+		plane
+			.get(r * pitch + x0 * px..r * pitch + (x0 + n) * px)
+			.map(<[u8]>::to_vec)
+			.ok_or(Message::Codec("d3d11va texture too small"))
+	};
+	let uv = bytes.get(pitch * rows..).ok_or(Message::Codec("d3d11va texture too small"))?;
+	if !p010 {
+		let mut out = Vec::with_capacity(w * h + 2 * cw * ch);
+		for r in y..y + h {
+			out.extend(row(bytes, r, x, w)?);
+		}
+		for r in y / 2..y / 2 + ch {
+			out.extend(row(uv, r, x & !1, 2 * cw)?);
+		}
+		let pixel = Pixel::new(PixelFormat::NV12, 8).expect("nv12");
+		return Ok(VideoFrame::from_packed(out, w as u32, h as u32, pixel, Keyframe::Key, None));
+	}
+	let shift = |b: &[u8]| (u16::from_le_bytes([b[0], b[1]]) >> 6).to_le_bytes();
+	let mut luma = Vec::with_capacity(2 * w * h);
+	for r in y..y + h {
+		luma.extend(row(bytes, r, x, w)?.chunks_exact(2).flat_map(shift));
+	}
+	let (mut u, mut v) = (Vec::with_capacity(2 * cw * ch), Vec::with_capacity(2 * cw * ch));
+	for r in y / 2..y / 2 + ch {
+		for pair in row(uv, r, x & !1, 2 * cw)?.chunks_exact(4) {
+			u.extend(shift(&pair[..2]));
+			v.extend(shift(&pair[2..]));
+		}
+	}
+	let pixel = Pixel::new(PixelFormat::YUV420, 10).expect("yuv420p10");
+	let planes = [
+		PlaneRef::new(FrameBuffer::from_vec(luma), 0, 2 * w, 2 * w, h),
+		PlaneRef::new(FrameBuffer::from_vec(u), 0, 2 * cw, 2 * cw, ch),
+		PlaneRef::new(FrameBuffer::from_vec(v), 0, 2 * cw, 2 * cw, ch),
+	];
+	let planes: Option<Vec<PlaneRef>> = planes.into_iter().collect();
+	let planes = planes.ok_or(Message::Codec("d3d11va plane sizes"))?;
+	Ok(VideoFrame::from_planes(planes, w as u32, h as u32, pixel, Keyframe::Key, None))
 }

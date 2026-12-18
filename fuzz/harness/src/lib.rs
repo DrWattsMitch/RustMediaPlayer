@@ -64,6 +64,11 @@ pub const DEMUXERS: &[(&str, Open)] = &[
 	("adts", container::adts::AdtsProbe::create_demuxer),
 	("mp3", container::mp3::Mp3Probe::create_demuxer),
 	("image", container::image::ImageProbe::create_demuxer),
+	("avi", container::avi::AviProbe::create_demuxer),
+	("flv", container::flv::FlvProbe::create_demuxer),
+	("dts", container::dts::DtsProbe::create_demuxer),
+	("mlp", container::mlp::MlpProbe::create_demuxer),
+	("asf", container::asf::AsfProbe::create_demuxer),
 ];
 
 /// Decoder targets: `decode_<name>`, the stream kind, and the codec IDs
@@ -137,6 +142,10 @@ pub const DECODERS: &[DecodeTarget] = &[
 	target("mpeg2", StreamKind::Video, &["mpeg2video", "mpeg1video"]),
 	target("image", StreamKind::Video, &["mjpeg", "png"]),
 	target("rawvideo", StreamKind::Video, &["rawvideo"]),
+	target("mpeg4", StreamKind::Video, &["mpeg4"]),
+	target("dts", StreamKind::Audio, &["dts"]),
+	target("mlp", StreamKind::Audio, &["truehd", "mlp"]),
+	target("wma", StreamKind::Audio, &["wmav1", "wmav2"]),
 	target("text_subtitle", StreamKind::Subtitle, &["subrip", "webvtt", "ass", "mov_text", "text"]),
 	target("bitmap_subtitle", StreamKind::Subtitle, &["hdmv_pgs_subtitle", "dvb_subtitle"]),
 ];
@@ -350,7 +359,9 @@ pub fn decode(target: &DecodeTarget, data: &[u8]) {
 		parameters: Parameters {
 			codec: CodecId::new(codec),
 			profile: None,
-			bitrate: None,
+			// WMA needs a bit rate; reuse the bits-per-sample byte so the
+			// input layout stays the same for every target.
+			bitrate: codec.starts_with("wma").then(|| u32::from(bits_per_sample.unwrap_or(1)) * 1000),
 			sample_rate,
 			channels,
 			width,
@@ -438,6 +449,12 @@ pub fn demux_target_for(data: &[u8]) -> Option<&'static str> {
 	let head = &data[..data.len().min(4096)];
 	let name = if riff::RiffProbe::demuxer_matches(head) {
 		"wav"
+	} else if asf::AsfProbe::demuxer_matches(head) {
+		"asf"
+	} else if avi::AviProbe::demuxer_matches(head) {
+		"avi"
+	} else if flv::FlvProbe::demuxer_matches(head) {
+		"flv"
 	} else if y4m::Y4mProbe::demuxer_matches(head) {
 		"y4m"
 	} else if image::ImageProbe::demuxer_matches(head) {
@@ -464,6 +481,10 @@ pub fn demux_target_for(data: &[u8]) -> Option<&'static str> {
 		"srt"
 	} else if sup::SupProbe::demuxer_matches(head) {
 		"sup"
+	} else if mlp::MlpProbe::demuxer_matches(head) {
+		"mlp"
+	} else if dts::DtsProbe::demuxer_matches(head) {
+		"dts"
 	} else if ac3::Ac3Probe::demuxer_matches(head) {
 		"ac3"
 	} else if adts::AdtsProbe::demuxer_matches(head) {

@@ -275,6 +275,7 @@ fn codec_from_fourcc(format: &FourCC) -> String {
 		b"twos" => "pcm_s16be",
 		b"tx3g" => "mov_text",
 		b"wvtt" => "webvtt",
+		b"c608" => "eia_608",
 		_ => return super::boxes::fourcc_string(format).to_lowercase(),
 	};
 	name.to_string()

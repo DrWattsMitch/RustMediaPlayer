@@ -1,10 +1,14 @@
-//! VAAPI (Linux, BSD): H.264 through [`rmp::hw::h264`].
+//! VAAPI (Linux, BSD): H.264 through [`rmp::hw::h264`]; HEVC, VP9 and AV1
+//! through [`rmp::hw::hevc`], [`rmp::hw::vp9`] and [`rmp::hw::av1`]
+//! (see `codecs.rs`).
 //!
-//! FFmpeg: `hwcontext_vaapi.c`, `vaapi_decode.c`, `vaapi_h264.c`.
+//! FFmpeg: `hwcontext_vaapi.c`, `vaapi_decode.c`, `vaapi_h264.c`,
+//! `vaapi_hevc.c`, `vaapi_vp9.c`, `vaapi_av1.c`.
 //! Surfaces are NV12 (P010 for High 10). [`GpuFrame::native`] is the VA
 //! surface; [`GpuFrame::dma_buf`] exports it as DMA-BUF for Vulkan, EGL or
 //! wgpu, and [`GpuFrame::download`] reads it back.
 
+mod codecs;
 mod ffi;
 
 use std::ffi::{CStr, c_int, c_void};
@@ -13,6 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use codecs::{VaAccel, av1_profiles, vp9_profiles};
 use ffi::*;
 use rmp::codecs::h264::params::Sps;
 use rmp::core::{FrameBuffer, Keyframe, Pixel, PixelFormat, PlaneRef, VideoFrame};
@@ -239,28 +244,41 @@ impl VaapiDevice {
 				sps.profile_idc, sps.bit_depth, sps.chroma_format_idc
 			)));
 		}
+		self.check_profile(
+			wanted,
+			&format!("h264 profile_idc {}", sps.profile_idc),
+			sps.bit_depth,
+			sps.mb_width * 16,
+			sps.mb_height * 16,
+		)
+	}
+
+	/// The first of `wanted` that the driver decodes (VLD) with
+	/// `bit_depth` 4:2:0 surfaces of `w` x `h`.
+	fn check_profile(
+		&self,
+		wanted: &[VAProfile],
+		what: &str,
+		bit_depth: u32,
+		w: u32,
+		h: u32,
+	) -> Result<VAProfile> {
 		let available = self.display.profiles();
 		let profile = wanted
 			.iter()
 			.copied()
 			.find(|p| available.contains(p) && self.display.has_vld(*p))
-			.ok_or_else(|| {
-				unsupported(format!("the VA driver cannot decode h264 profile_idc {}", sps.profile_idc))
-			})?;
+			.ok_or_else(|| unsupported(format!("the VA driver cannot decode {what}")))?;
 		let [rt, max_w, max_h] = self.display.attributes(
 			profile,
 			&[VAConfigAttribRTFormat, VAConfigAttribMaxPictureWidth, VAConfigAttribMaxPictureHeight],
 		)[..] else {
 			unreachable!()
 		};
-		let need_rt = rt_format(sps.bit_depth);
+		let need_rt = rt_format(bit_depth);
 		if rt != VA_ATTRIB_NOT_SUPPORTED && rt & need_rt == 0 {
-			return Err(unsupported(format!(
-				"the VA driver has no {}-bit 4:2:0 surfaces",
-				sps.bit_depth
-			)));
+			return Err(unsupported(format!("the VA driver has no {bit_depth}-bit 4:2:0 surfaces")));
 		}
-		let (w, h) = (sps.mb_width * 16, sps.mb_height * 16);
 		if (max_w != VA_ATTRIB_NOT_SUPPORTED && w > max_w)
 			|| (max_h != VA_ATTRIB_NOT_SUPPORTED && h > max_h)
 		{
@@ -285,26 +303,53 @@ impl HwDevice for VaapiDevice {
 	}
 
 	fn probe(&self, config: &HwStreamConfig) -> Result<()> {
-		if config.codec != HwCodec::H264 {
-			return Err(unsupported(format!(
-				"the vaapi backend decodes h264 only (not {})",
-				config.codec.id()
-			)));
-		}
-		// Without out-of-band parameter sets (MPEG-TS) the SPS is checked
-		// when it arrives.
-		match config_sps(config) {
-			Some(sps) => {
-				probe_sps(&sps)?;
-				self.pick_profile(&sps).map(|_| ())
+		// Without out-of-band parameter sets (MPEG-TS) the sequence is
+		// checked when it arrives.
+		match config.codec {
+			HwCodec::H264 => match config_sps(config) {
+				Some(sps) => {
+					probe_sps(&sps)?;
+					self.pick_profile(&sps).map(|_| ())
+				}
+				None => Ok(()),
+			},
+			HwCodec::Hevc => {
+				rmp::hw::hevc::probe_config(config, |seq| self.sequence_profile(seq).map(|_| ()))
 			}
-			None => Ok(()),
+			HwCodec::Vp9 => {
+				rmp::hw::vp9::probe_config(config)?;
+				let profile = if config.bit_depth > 8 { 2 } else { 0 };
+				self
+					.check_profile(vp9_profiles(profile), "vp9", u32::from(config.bit_depth.max(8)), 0, 0)
+					.map(|_| ())
+			}
+			HwCodec::Av1 => {
+				rmp::hw::av1::probe_config(config)?;
+				self
+					.check_profile(av1_profiles(0), "av1", u32::from(config.bit_depth.max(8)), 0, 0)
+					.map(|_| ())
+			}
+			HwCodec::Vp8 => Err(unsupported("the vaapi backend does not decode vp8")),
 		}
 	}
 
 	fn open(&self, config: &HwStreamConfig) -> Result<Box<dyn HwDecoder>> {
-		let accel = VaH264 { device: self.clone(), session: None };
-		Ok(Box::new(H264AccelDecoder::new(accel, config)?))
+		Ok(match config.codec {
+			HwCodec::H264 => {
+				let accel = VaH264 { device: self.clone(), session: None };
+				Box::new(H264AccelDecoder::new(accel, config)?)
+			}
+			HwCodec::Hevc => {
+				Box::new(rmp::hw::hevc::HevcAccelDecoder::new(VaAccel::new(self.clone()), config)?)
+			}
+			HwCodec::Vp9 => {
+				Box::new(rmp::hw::vp9::Vp9AccelDecoder::new(VaAccel::new(self.clone()), config)?)
+			}
+			HwCodec::Av1 => {
+				Box::new(rmp::hw::av1::Av1AccelDecoder::new(VaAccel::new(self.clone()), config)?)
+			}
+			HwCodec::Vp8 => return Err(unsupported("the vaapi backend does not decode vp8")),
+		})
 	}
 }
 
@@ -329,68 +374,188 @@ impl Drop for Surfaces {
 	}
 }
 
+/// A decoding context with its config and surfaces.
 struct Session {
+	display: Arc<Display>,
 	surfaces: Arc<Surfaces>,
 	config: VAConfigID,
 	context: VAContextID,
 }
 
-/// The [`H264Accel`] for VAAPI.
-struct VaH264 {
-	device: VaapiDevice,
-	session: Option<Session>,
+impl Session {
+	/// Creates `count` 4:2:0 surfaces of `w` x `h` and a VLD context for
+	/// `profile` on them.
+	fn create(
+		display: &Arc<Display>,
+		profile: VAProfile,
+		bit_depth: u32,
+		(w, h): (u32, u32),
+		count: usize,
+		crop: [u32; 4],
+	) -> Result<Self> {
+		let d = display;
+		let rt = rt_format(bit_depth);
+		let mut config = VA_INVALID_ID;
+		let mut attrib = [VAConfigAttrib { type_: VAConfigAttribRTFormat, value: rt }];
+		d.call("vaCreateConfig", |api, dpy| {
+			// SAFETY: one initialized attribute; `config` receives the id.
+			unsafe {
+				(api.vaCreateConfig)(dpy, profile, VAEntrypointVLD, attrib.as_mut_ptr(), 1, &mut config)
+			}
+		})?;
+		let destroy_config = || {
+			// SAFETY: the config was just created and nothing uses it.
+			let _ = d.call("vaDestroyConfig", |api, dpy| unsafe { (api.vaDestroyConfig)(dpy, config) });
+		};
+		let mut ids = vec![VA_INVALID_SURFACE; count];
+		if let Err(e) = d.call("vaCreateSurfaces", |api, dpy| {
+			// SAFETY: `ids` has room for `count` ids; no attributes.
+			unsafe {
+				(api.vaCreateSurfaces)(
+					dpy,
+					rt,
+					w,
+					h,
+					ids.as_mut_ptr(),
+					ids.len() as u32,
+					std::ptr::null_mut(),
+					0,
+				)
+			}
+		}) {
+			destroy_config();
+			return Err(e);
+		}
+		let format = if bit_depth > 8 { SurfaceFormat::P010 } else { SurfaceFormat::Nv12 };
+		let surfaces = Arc::new(Surfaces { display: d.clone(), ids, format, crop });
+		let mut context = VA_INVALID_ID;
+		let mut targets = surfaces.ids.clone();
+		if let Err(e) = d.call("vaCreateContext", |api, dpy| {
+			// SAFETY: render targets are the surfaces just created, which
+			// outlive the context (`Session` holds them).
+			unsafe {
+				(api.vaCreateContext)(
+					dpy,
+					config,
+					w as c_int,
+					h as c_int,
+					VA_PROGRESSIVE,
+					targets.as_mut_ptr(),
+					targets.len() as c_int,
+					&mut context,
+				)
+			}
+		}) {
+			destroy_config();
+			return Err(e);
+		}
+		Ok(Self { display: d.clone(), surfaces, config, context })
+	}
+
+	fn surface(&self, slot: &Slot) -> VASurfaceID {
+		self.surfaces.ids[slot.index() as usize]
+	}
+
+	/// Starts collecting the buffers of one picture.
+	fn picture(&self) -> Render<'_> {
+		Render { display: &self.display, context: self.context, buffers: Vec::with_capacity(8) }
+	}
+
+	/// Waits for `slot` and wraps it for the application.
+	fn export(&self, slot: &Slot, crop: [u32; 4]) -> Result<Arc<dyn GpuTexture>> {
+		let surface = self.surface(slot);
+		// Output happens after reordering, so this rarely waits.
+		self.display.call("vaSyncSurface", |api, dpy| {
+			// SAFETY: a surface of this display.
+			unsafe { (api.vaSyncSurface)(dpy, surface) }
+		})?;
+		Ok(Arc::new(VaTexture { surfaces: self.surfaces.clone(), surface, crop, _slot: slot.clone() }))
+	}
 }
 
-impl VaH264 {
-	fn display(&self) -> &Arc<Display> {
-		&self.device.display
+impl Drop for Session {
+	fn drop(&mut self) {
+		let (context, config) = (self.context, self.config);
+		let _ = self.display.call("vaDestroyContext", |api, dpy| {
+			// SAFETY: context and config were created by `create`; buffers
+			// made on the context are destroyed by each `Render`.
+			unsafe {
+				(api.vaDestroyContext)(dpy, context);
+				(api.vaDestroyConfig)(dpy, config)
+			}
+		});
+		// `self.surfaces` drops with the last frame still holding it.
 	}
+}
 
-	fn close(&mut self) {
-		if let Some(s) = self.session.take() {
-			let d = self.device.display.clone();
-			let _ = d.call("vaDestroyContext", |api, dpy| {
-				// SAFETY: context and config were created by `configure`.
-				unsafe {
-					(api.vaDestroyContext)(dpy, s.context);
-					(api.vaDestroyConfig)(dpy, s.config)
-				}
-			});
-			// `s.surfaces` drops with the last frame still holding it.
-		}
-	}
+/// The parameter and data buffers of one picture. They are destroyed when
+/// this drops, after [`Render::submit`] or on an error before it.
+struct Render<'a> {
+	display: &'a Display,
+	context: VAContextID,
+	buffers: Vec<VABufferID>,
+}
 
-	fn buffer<T>(
-		&self,
-		context: VAContextID,
-		kind: VABufferType,
-		data: &[T],
-		out: &mut Vec<VABufferID>,
-	) -> Result<()> {
+impl Render<'_> {
+	/// One buffer of `kind` holding `data`: an array of parameter
+	/// structures, or (for [`VASliceDataBufferType`]) a blob of bytes.
+	fn add<T: Copy>(&mut self, kind: VABufferType, data: &[T]) -> Result<()> {
 		let mut id = VA_INVALID_ID;
-		// Slice data is one blob of bytes; parameter buffers are arrays of
-		// structures.
 		let (elem, count) = if kind == VASliceDataBufferType {
 			(std::mem::size_of_val(data) as u32, 1)
 		} else {
 			(std::mem::size_of::<T>() as u32, data.len() as u32)
 		};
-		self.display().call("vaCreateBuffer", |api, dpy| {
+		let context = self.context;
+		self.display.call("vaCreateBuffer", |api, dpy| {
 			// SAFETY: libva copies `elem * count` bytes from `data`, which
 			// is exactly the slice; it does not keep the pointer.
 			unsafe {
 				(api.vaCreateBuffer)(dpy, context, kind, elem, count, data.as_ptr() as *mut c_void, &mut id)
 			}
 		})?;
-		out.push(id);
+		self.buffers.push(id);
 		Ok(())
+	}
+
+	fn add_one<T: Copy>(&mut self, kind: VABufferType, value: &T) -> Result<()> {
+		self.add(kind, std::slice::from_ref(value))
+	}
+
+	/// Decodes the picture into `target`.
+	fn submit(mut self, target: VASurfaceID) -> Result<()> {
+		let (d, context) = (self.display, self.context);
+		d.call("vaBeginPicture", |api, dpy| {
+			// SAFETY: context and target surface belong to this session.
+			unsafe { (api.vaBeginPicture)(dpy, context, target) }
+		})?;
+		let buffers = &mut self.buffers;
+		let rendered = d.call("vaRenderPicture", |api, dpy| {
+			// SAFETY: every id in `buffers` was created on `context`.
+			unsafe { (api.vaRenderPicture)(dpy, context, buffers.as_mut_ptr(), buffers.len() as c_int) }
+		});
+		// SAFETY: closes the picture opened above, even on error.
+		let ended = d.call("vaEndPicture", |api, dpy| unsafe { (api.vaEndPicture)(dpy, context) });
+		rendered.and(ended)
 	}
 }
 
-impl Drop for VaH264 {
+impl Drop for Render<'_> {
 	fn drop(&mut self) {
-		self.close();
+		for &id in &self.buffers {
+			// SAFETY: created by `add`; the driver is done with them after
+			// vaEndPicture (FFmpeg destroys them at the same point), and
+			// unused ones were never submitted.
+			let _ =
+				self.display.call("vaDestroyBuffer", |api, dpy| unsafe { (api.vaDestroyBuffer)(dpy, id) });
+		}
 	}
+}
+
+/// The [`H264Accel`] for VAAPI.
+struct VaH264 {
+	device: VaapiDevice,
+	session: Option<Session>,
 }
 
 fn va_pic(
@@ -425,65 +590,12 @@ impl H264Accel for VaH264 {
 	}
 
 	fn configure(&mut self, sps: &Sps, surfaces: usize) -> Result<()> {
-		self.close();
+		self.session = None;
 		let profile = self.device.pick_profile(sps)?;
-		let rt = rt_format(sps.bit_depth);
-		let (w, h) = (sps.mb_width * 16, sps.mb_height * 16);
-		let d = self.display().clone();
-		let mut config = VA_INVALID_ID;
-		let mut attrib = [VAConfigAttrib { type_: VAConfigAttribRTFormat, value: rt }];
-		d.call("vaCreateConfig", |api, dpy| {
-			// SAFETY: one initialized attribute; `config` receives the id.
-			unsafe {
-				(api.vaCreateConfig)(dpy, profile, VAEntrypointVLD, attrib.as_mut_ptr(), 1, &mut config)
-			}
-		})?;
-		let mut ids = vec![VA_INVALID_SURFACE; surfaces];
-		if let Err(e) = d.call("vaCreateSurfaces", |api, dpy| {
-			// SAFETY: `ids` has room for `surfaces` ids; no attributes.
-			unsafe {
-				(api.vaCreateSurfaces)(
-					dpy,
-					rt,
-					w,
-					h,
-					ids.as_mut_ptr(),
-					ids.len() as u32,
-					std::ptr::null_mut(),
-					0,
-				)
-			}
-		}) {
-			// SAFETY: the config was just created.
-			let _ = d.call("vaDestroyConfig", |api, dpy| unsafe { (api.vaDestroyConfig)(dpy, config) });
-			return Err(e);
-		}
-		let format = if sps.bit_depth > 8 { SurfaceFormat::P010 } else { SurfaceFormat::Nv12 };
 		let crop = [sps.crop[0], sps.crop[2], sps.width(), sps.height()];
-		let surfaces = Arc::new(Surfaces { display: d.clone(), ids, format, crop });
-		let mut context = VA_INVALID_ID;
-		let mut targets = surfaces.ids.clone();
-		if let Err(e) = d.call("vaCreateContext", |api, dpy| {
-			// SAFETY: render targets are the surfaces just created, which
-			// outlive the context (`Session` holds them).
-			unsafe {
-				(api.vaCreateContext)(
-					dpy,
-					config,
-					w as c_int,
-					h as c_int,
-					VA_PROGRESSIVE,
-					targets.as_mut_ptr(),
-					targets.len() as c_int,
-					&mut context,
-				)
-			}
-		}) {
-			// SAFETY: as above.
-			let _ = d.call("vaDestroyConfig", |api, dpy| unsafe { (api.vaDestroyConfig)(dpy, config) });
-			return Err(e);
-		}
-		self.session = Some(Session { surfaces, config, context });
+		let size = (sps.mb_width * 16, sps.mb_height * 16);
+		self.session =
+			Some(Session::create(&self.device.display, profile, sps.bit_depth, size, surfaces, crop)?);
 		Ok(())
 	}
 
@@ -542,20 +654,13 @@ impl H264Accel for VaH264 {
 		let (l4, l8) = pic.scaling_lists_zigzag();
 		let iq = VAIQMatrixBufferH264 { ScalingList4x4: l4, ScalingList8x8: l8, va_reserved: [0; 4] };
 
-		let context = session.context;
-		let mut buffers = Vec::with_capacity(2 + 2 * pic.slices.len());
-		let result = (|| {
-			self.buffer(
-				context,
-				VAPictureParameterBufferType,
-				std::slice::from_ref(&params),
-				&mut buffers,
-			)?;
-			self.buffer(context, VAIQMatrixBufferType, std::slice::from_ref(&iq), &mut buffers)?;
+		let mut render = session.picture();
+		render.add_one(VAPictureParameterBufferType, &params)?;
+		render.add_one(VAIQMatrixBufferType, &iq)?;
+		{
 			for s in pic.slices {
 				let h = s.header;
-				// SAFETY: plain-old-data struct; all-zero is a valid value.
-				let mut sp: VASliceParameterBufferH264 = unsafe { std::mem::zeroed() };
+				let mut sp = VASliceParameterBufferH264::zeroed();
 				sp.slice_data_size = s.nal.len() as u32;
 				sp.slice_data_offset = 0;
 				sp.slice_data_flag = VA_SLICE_DATA_FLAG_ALL;
@@ -619,46 +724,16 @@ impl H264Accel for VaH264 {
 						}
 					}
 				}
-				self.buffer(
-					context,
-					VASliceParameterBufferType,
-					std::slice::from_ref(&sp),
-					&mut buffers,
-				)?;
-				self.buffer(context, VASliceDataBufferType, s.nal, &mut buffers)?;
+				render.add_one(VASliceParameterBufferType, &sp)?;
+				render.add(VASliceDataBufferType, s.nal)?;
 			}
-			let target = surfaces.ids[pic.target.index() as usize];
-			let d = self.display();
-			d.call("vaBeginPicture", |api, dpy| {
-				// SAFETY: context and target surface belong to this session.
-				unsafe { (api.vaBeginPicture)(dpy, context, target) }
-			})?;
-			let rendered = d.call("vaRenderPicture", |api, dpy| {
-				// SAFETY: every id in `buffers` was created on `context`.
-				unsafe { (api.vaRenderPicture)(dpy, context, buffers.as_mut_ptr(), buffers.len() as c_int) }
-			});
-			// SAFETY: closes the picture opened above, even on error.
-			let ended = d.call("vaEndPicture", |api, dpy| unsafe { (api.vaEndPicture)(dpy, context) });
-			rendered.and(ended)
-		})();
-		let d = self.display();
-		for id in buffers {
-			// SAFETY: created above; the driver is done with them after
-			// vaEndPicture (FFmpeg destroys them at the same point).
-			let _ = d.call("vaDestroyBuffer", |api, dpy| unsafe { (api.vaDestroyBuffer)(dpy, id) });
 		}
-		result
+		render.submit(session.surface(pic.target))
 	}
 
 	fn export(&mut self, slot: &Slot) -> Result<Arc<dyn GpuTexture>> {
 		let session = self.session.as_ref().ok_or(Message::Codec("vaapi export before configure"))?;
-		let surface = session.surfaces.ids[slot.index() as usize];
-		// Output happens after reordering, so this rarely waits.
-		self.display().call("vaSyncSurface", |api, dpy| {
-			// SAFETY: a surface of this display.
-			unsafe { (api.vaSyncSurface)(dpy, surface) }
-		})?;
-		Ok(Arc::new(VaTexture { surfaces: session.surfaces.clone(), surface, _slot: slot.clone() }))
+		session.export(slot, session.surfaces.crop)
 	}
 
 	fn surface_format(&self) -> SurfaceFormat {
@@ -671,6 +746,9 @@ impl H264Accel for VaH264 {
 struct VaTexture {
 	surfaces: Arc<Surfaces>,
 	surface: VASurfaceID,
+	/// The picture's visible area (VP9 and AV1 frames can be smaller
+	/// than the surfaces).
+	crop: [u32; 4],
 	_slot: Slot,
 }
 
@@ -750,7 +828,7 @@ impl GpuTexture for VaTexture {
 			// SAFETY: the mapping is `data_size` bytes and stays valid until
 			// vaUnmapBuffer below; we only read it.
 			let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, image.data_size as usize) };
-			copy_image(bytes, &image, self.surfaces.crop)
+			copy_image(bytes, &image, self.crop)
 		});
 		let buf = image.buf;
 		let id = image.image_id;

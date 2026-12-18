@@ -20,7 +20,7 @@
 //!
 //! FFmpeg: `libavcodec/mjpegdec.c`, `libavcodec/pngdec.c`.
 
-mod inflate;
+pub(crate) mod inflate;
 pub mod jpeg;
 pub mod png;
 

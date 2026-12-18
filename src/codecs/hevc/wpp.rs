@@ -29,7 +29,7 @@ use super::ctu::{
 };
 use super::decoder::SliceJob;
 use super::intra;
-use super::picture::MvField;
+use super::picture::{MvField, Samples};
 use crate::codecs::threading::Progress;
 
 /// Reusable row-thread workspaces (allocating and clearing a full-size
@@ -47,6 +47,9 @@ impl Workspaces {
 					&& a.height == b.height
 					&& a.log2_ctb_size == b.log2_ctb_size
 					&& a.log2_min_cb_size == b.log2_min_cb_size
+					// Plane geometry and sample size (8-bit planes are u8).
+					&& a.chroma_format_idc == b.chroma_format_idc
+					&& (a.bit_depth == 8) == (b.bit_depth == 8)
 			});
 			k.map(|k| v.swap_remove(k))
 		};
@@ -116,7 +119,7 @@ fn substream_starts(s: &SliceJob) -> Vec<usize> {
 
 /// The bottom line of a CTB row, as the row below reads it.
 struct Edge {
-	planes: [Vec<u16>; 3],
+	planes: [Samples; 3],
 	mvf: Vec<MvField>,
 	cbf: Vec<u8>,
 	skip: Vec<u8>,
@@ -155,7 +158,10 @@ impl Edge {
 		let sps = &*pic.sps;
 		let cw = sps.ctb_width as usize;
 		Self {
-			planes: [0, 1, 2].map(|c| vec![0; sps.plane_size(c).0]),
+			planes: [0, 1, 2].map(|c| {
+				let n = sps.plane_size(c).0;
+				if pic.planes[0].is8() { Samples::U8(vec![0; n]) } else { Samples::U16(vec![0; n]) }
+			}),
 			mvf: vec![MvField::default(); pic.w4],
 			cbf: vec![0; pic.w4],
 			skip: vec![0; sps.min_cb_width as usize],
@@ -190,7 +196,11 @@ impl Edge {
 			let p = &mut pic.planes[c];
 			let y = ((l.y + 1) >> vs) - 1;
 			let at = p.idx(0, y as isize);
-			mv(&mut self.planes[c], &mut p.data, at, x0 >> hs, x1 >> hs, export);
+			match (&mut self.planes[c], &mut p.data) {
+				(Samples::U8(e), Samples::U8(g)) => mv(e, g, at, x0 >> hs, x1 >> hs, export),
+				(Samples::U16(e), Samples::U16(g)) => mv(e, g, at, x0 >> hs, x1 >> hs, export),
+				_ => unreachable!("edge and picture planes share the SPS"),
+			}
 		}
 		let (a4, b4) = (x0 >> 2, x1.div_ceil(4).min(pic.w4));
 		let at4 = l.y4 * pic.w4;
@@ -298,7 +308,11 @@ fn export_column(e: &mut Edge, pic: &PicState, cy: usize, cx: usize) {
 		let y = ((l.y + 1) >> vs) - 1;
 		let at = p.idx(0, y as isize);
 		let (a, b) = (x0 >> hs, x1 >> hs);
-		e.planes[c][a..b].copy_from_slice(&p.data[at + a..at + b]);
+		match (&mut e.planes[c], &p.data) {
+			(Samples::U8(e), Samples::U8(g)) => e[a..b].copy_from_slice(&g[at + a..at + b]),
+			(Samples::U16(e), Samples::U16(g)) => e[a..b].copy_from_slice(&g[at + a..at + b]),
+			_ => unreachable!("edge and picture planes share the SPS"),
+		}
 	}
 	let (a4, b4) = (x0 >> 2, x1.div_ceil(4).min(pic.w4));
 	let at4 = l.y4 * pic.w4;
@@ -362,7 +376,7 @@ fn reset_ctb(pic: &mut PicState, cx: usize, cy: usize) {
 		let p = &mut pic.planes[c];
 		for y in r.luma[0] >> vs..r.luma[1] >> vs {
 			let at = p.idx(0, y as isize);
-			p.data[at + (r.luma[2] >> hs)..at + (r.luma[3] >> hs)].fill(mid);
+			p.fill(at + (r.luma[2] >> hs)..at + (r.luma[3] >> hs), mid);
 		}
 	}
 	let w4 = pic.w4;
@@ -392,7 +406,7 @@ fn merge_row(pic: &mut PicState, ws: &PicState, cy: usize, n: usize, decoded: us
 		for y in r.luma[0] >> vs..r.luma[1] >> vs {
 			let at = d.idx(0, y as isize);
 			let (a, b) = (at + (r.luma[2] >> hs), at + (r.luma[3] >> hs));
-			d.data[a..b].copy_from_slice(&s.data[a..b]);
+			d.copy_from(s, a..b);
 		}
 	}
 	let w4 = pic.w4;
@@ -594,7 +608,7 @@ impl Edge {
 	/// An edge that only carries contexts (one thread: rows decode in place).
 	fn empty() -> Self {
 		Self {
-			planes: [Vec::new(), Vec::new(), Vec::new()],
+			planes: std::array::from_fn(|_| Samples::U16(Vec::new())),
 			mvf: Vec::new(),
 			cbf: Vec::new(),
 			skip: Vec::new(),

@@ -6,7 +6,7 @@
 //! picture. Reference planes are edge-padded, so block positions are only
 //! clamped to stay inside the padding.
 
-use super::picture::Plane;
+use super::picture::{Pixel, Plane, px};
 
 const LUMA_FILTER: [[i32; 8]; 4] = [
 	[0, 0, 0, 64, 0, 0, 0, 0],
@@ -46,16 +46,35 @@ pub fn interpolate(
 	out: &mut [i16],
 	tmp: &mut [i16],
 ) {
+	px!(plane, d => interpolate_px(plane, &d[..], x, y, fx, fy, w, h, chroma, bit_depth, out, tmp))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn interpolate_px<P: Pixel>(
+	plane: &Plane,
+	d: &[P],
+	x: isize,
+	y: isize,
+	fx: usize,
+	fy: usize,
+	w: usize,
+	h: usize,
+	chroma: bool,
+	bit_depth: u32,
+	out: &mut [i16],
+	tmp: &mut [i16],
+) {
 	if !w.is_multiple_of(4) || !crate::simd::enabled() {
-		return interpolate_scalar(plane, x, y, fx, fy, w, h, chroma, bit_depth, out, tmp);
+		return interpolate_scalar_px(plane, d, x, y, fx, fy, w, h, chroma, bit_depth, out, tmp);
 	}
 	let (x, y) = clamp_position(plane, x, y, w, h, if chroma { 4 } else { 8 });
 	let base = plane.idx(x, y);
+	let s = plane.stride;
 	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 	if w.is_multiple_of(16)
 		&& let Some(tok) = crate::simd::avx2()
 	{
-		let (d, s) = (&plane.data[..], plane.stride);
 		let (fxv, fyv) = (fx != 0, fy != 0);
 		return if chroma {
 			let (fh, fv) = (CHROMA_FILTER[fx], CHROMA_FILTER[fy]);
@@ -67,36 +86,10 @@ pub fn interpolate(
 	}
 	if chroma {
 		let (fh, fv) = (CHROMA_FILTER[fx], CHROMA_FILTER[fy]);
-		super::simd::interp_chroma(
-			&plane.data,
-			plane.stride,
-			base,
-			&fh,
-			&fv,
-			fx != 0,
-			fy != 0,
-			w,
-			h,
-			bit_depth,
-			out,
-			tmp,
-		);
+		super::simd::interp_chroma(d, s, base, &fh, &fv, fx != 0, fy != 0, w, h, bit_depth, out, tmp);
 	} else {
 		let (fh, fv) = (LUMA_FILTER[fx], LUMA_FILTER[fy]);
-		super::simd::interp_luma(
-			&plane.data,
-			plane.stride,
-			base,
-			&fh,
-			&fv,
-			fx != 0,
-			fy != 0,
-			w,
-			h,
-			bit_depth,
-			out,
-			tmp,
-		);
+		super::simd::interp_luma(d, s, base, &fh, &fv, fx != 0, fy != 0, w, h, bit_depth, out, tmp);
 	}
 }
 
@@ -130,19 +123,33 @@ pub fn put_uni(
 	bit_depth: u32,
 	wp: Option<(Wp, u32)>,
 ) {
+	let s = dst.stride;
+	px!(mut dst, d => put_uni_px(&mut d[..], s, at, src, w, h, bit_depth, wp))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn put_uni_px<P: Pixel>(
+	d: &mut [P],
+	s: usize,
+	at: usize,
+	src: &[i16],
+	w: usize,
+	h: usize,
+	bit_depth: u32,
+	wp: Option<(Wp, u32)>,
+) {
 	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 	if wp.is_none()
 		&& w.is_multiple_of(16)
 		&& let Some(tok) = crate::simd::avx2()
 	{
-		let s = dst.stride;
-		return super::simd256::put_uni(tok, &mut dst.data, s, at, src, w, h, bit_depth);
+		return super::simd256::put_uni(tok, d, s, at, src, w, h, bit_depth);
 	}
 	if wp.is_none() && w.is_multiple_of(4) && crate::simd::enabled() {
-		let s = dst.stride;
-		super::simd::put_uni(&mut dst.data, s, at, src, w, h, bit_depth);
+		super::simd::put_uni(d, s, at, src, w, h, bit_depth);
 	} else {
-		put_uni_scalar(dst, at, src, w, h, bit_depth, wp);
+		put_uni_scalar_px(d, s, at, src, w, h, bit_depth, wp);
 	}
 }
 
@@ -159,27 +166,42 @@ pub fn put_bi(
 	bit_depth: u32,
 	wp: Option<(Wp, Wp, u32)>,
 ) {
+	let s = dst.stride;
+	px!(mut dst, d => put_bi_px(&mut d[..], s, at, a, b, w, h, bit_depth, wp))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn put_bi_px<P: Pixel>(
+	d: &mut [P],
+	s: usize,
+	at: usize,
+	a: &[i16],
+	b: &[i16],
+	w: usize,
+	h: usize,
+	bit_depth: u32,
+	wp: Option<(Wp, Wp, u32)>,
+) {
 	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 	if wp.is_none()
 		&& w.is_multiple_of(16)
 		&& let Some(tok) = crate::simd::avx2()
 	{
-		let s = dst.stride;
-		return super::simd256::put_bi(tok, &mut dst.data, s, at, a, b, w, h, bit_depth);
+		return super::simd256::put_bi(tok, d, s, at, a, b, w, h, bit_depth);
 	}
 	if wp.is_none() && w.is_multiple_of(4) && crate::simd::enabled() {
-		let s = dst.stride;
-		super::simd::put_bi(&mut dst.data, s, at, a, b, w, h, bit_depth);
+		super::simd::put_bi(d, s, at, a, b, w, h, bit_depth);
 	} else {
-		put_bi_scalar(dst, at, a, b, w, h, bit_depth, wp);
+		put_bi_scalar_px(d, s, at, a, b, w, h, bit_depth, wp);
 	}
 }
 
 /// Scratch rows for the separable (horizontal then vertical) case.
 pub const TMP_LEN: usize = (MAX_PB + 7) * MAX_PB;
 
-crate::multiversion! {
 /// Scalar [`interpolate`].
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn interpolate_scalar(
 	plane: &Plane,
@@ -194,20 +216,40 @@ pub fn interpolate_scalar(
 	out: &mut [i16],
 	tmp: &mut [i16],
 ) {
+	px!(plane, d => interpolate_scalar_px(plane, &d[..], x, y, fx, fy, w, h, chroma, bit_depth, out, tmp))
+}
+
+crate::multiversion! {
+#[allow(clippy::too_many_arguments)]
+fn interpolate_scalar_px<P: Pixel>(
+	plane: &Plane,
+	d: &[P],
+	x: isize,
+	y: isize,
+	fx: usize,
+	fy: usize,
+	w: usize,
+	h: usize,
+	chroma: bool,
+	bit_depth: u32,
+	out: &mut [i16],
+	tmp: &mut [i16],
+) {
 	if chroma {
 		let f = |i: usize| CHROMA_FILTER[i];
-		interp::<4>(plane, x, y, f(fx), f(fy), fx != 0, fy != 0, w, h, bit_depth, out, tmp);
+		interp::<4, P>(plane, d, x, y, f(fx), f(fy), fx != 0, fy != 0, w, h, bit_depth, out, tmp);
 	} else {
 		let f = |i: usize| LUMA_FILTER[i];
-		interp::<8>(plane, x, y, f(fx), f(fy), fx != 0, fy != 0, w, h, bit_depth, out, tmp);
+		interp::<8, P>(plane, d, x, y, f(fx), f(fy), fx != 0, fy != 0, w, h, bit_depth, out, tmp);
 	}
 }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn interp<const T: usize>(
+fn interp<const T: usize, P: Pixel>(
 	plane: &Plane,
+	d: &[P],
 	x: isize,
 	y: isize,
 	fh: [i32; T],
@@ -223,7 +265,6 @@ fn interp<const T: usize>(
 	let half = T / 2 - 1; // samples before the current one
 	let (x, y) = clamp_position(plane, x, y, w, h, T);
 	let s = plane.stride;
-	let d = &plane.data[..];
 	let shift1 = bit_depth - 8;
 	let out = &mut out[..w * h];
 	if !frac_x && !frac_y {
@@ -231,7 +272,7 @@ fn interp<const T: usize>(
 		for (r, o) in out.chunks_exact_mut(w).enumerate() {
 			let src = plane.idx(x, y + r as isize);
 			for (o, &v) in o.iter_mut().zip(&d[src..src + w]) {
-				*o = (v << shift3) as i16;
+				*o = (v.get() << shift3) as i16;
 			}
 		}
 		return;
@@ -239,7 +280,7 @@ fn interp<const T: usize>(
 	if !frac_y {
 		for (r, o) in out.chunks_exact_mut(w).enumerate() {
 			let src = plane.idx(x - half as isize, y + r as isize);
-			hfilter::<T>(&d[src..src + w + T - 1], &fh, shift1, o);
+			hfilter::<T, P>(&d[src..src + w + T - 1], &fh, shift1, o);
 		}
 		return;
 	}
@@ -251,7 +292,7 @@ fn interp<const T: usize>(
 			for (t, &f) in fv.iter().enumerate() {
 				let row = &d[src + t * s..src + t * s + w];
 				for (a, &v) in acc.iter_mut().zip(row) {
-					*a += f * i32::from(v);
+					*a += f * v.get();
 				}
 			}
 			for (o, &a) in o.iter_mut().zip(acc.iter()) {
@@ -265,7 +306,7 @@ fn interp<const T: usize>(
 	let tmp = &mut tmp[..rows * w];
 	for (r, t) in tmp.chunks_exact_mut(w).enumerate() {
 		let src = plane.idx(x - half as isize, y + r as isize - half as isize);
-		hfilter::<T>(&d[src..src + w + T - 1], &fh, shift1, t);
+		hfilter::<T, P>(&d[src..src + w + T - 1], &fh, shift1, t);
 	}
 	for (r, o) in out.chunks_exact_mut(w).enumerate() {
 		let mut acc = [0i32; MAX_PB];
@@ -285,13 +326,13 @@ fn interp<const T: usize>(
 /// One row of a horizontal `T`-tap filter: `src` holds `out.len() + T - 1`
 /// samples.
 #[inline(always)]
-fn hfilter<const T: usize>(src: &[u16], f: &[i32; T], shift: u32, out: &mut [i16]) {
+fn hfilter<const T: usize, P: Pixel>(src: &[P], f: &[i32; T], shift: u32, out: &mut [i16]) {
 	let w = out.len();
 	let mut acc = [0i32; MAX_PB];
 	let acc = &mut acc[..w];
 	for (t, &f) in f.iter().enumerate() {
 		for (a, &v) in acc.iter_mut().zip(&src[t..t + w]) {
-			*a += f * i32::from(v);
+			*a += f * v.get();
 		}
 	}
 	for (o, &a) in out.iter_mut().zip(acc.iter()) {
@@ -306,8 +347,8 @@ pub struct Wp {
 	pub offset: i32,
 }
 
-crate::multiversion! {
 /// Scalar [`put_uni`].
+#[cfg(test)]
 pub fn put_uni_scalar(
 	dst: &mut Plane,
 	at: usize,
@@ -318,22 +359,37 @@ pub fn put_uni_scalar(
 	wp: Option<(Wp, u32)>,
 ) {
 	let s = dst.stride;
+	px!(mut dst, d => put_uni_scalar_px(&mut d[..], s, at, src, w, h, bit_depth, wp))
+}
+
+crate::multiversion! {
+#[allow(clippy::too_many_arguments)]
+fn put_uni_scalar_px<P: Pixel>(
+	d: &mut [P],
+	s: usize,
+	at: usize,
+	src: &[i16],
+	w: usize,
+	h: usize,
+	bit_depth: u32,
+	wp: Option<(Wp, u32)>,
+) {
 	let max = (1i32 << bit_depth) - 1;
 	let shift = 14 - bit_depth;
 	match wp {
 		None => {
 			let add = if shift > 0 { 1 << (shift - 1) } else { 0 };
 			for r in 0..h {
-				let row = &mut dst.data[at + r * s..at + r * s + w];
+				let row = &mut d[at + r * s..at + r * s + w];
 				for (o, &v) in row.iter_mut().zip(&src[r * w..r * w + w]) {
-					*o = ((i32::from(v) + add) >> shift).clamp(0, max) as u16;
+					*o = P::px(((i32::from(v) + add) >> shift).clamp(0, max));
 				}
 			}
 		}
 		Some((p, denom)) => {
 			let log2wd = denom + shift;
 			for r in 0..h {
-				let row = &mut dst.data[at + r * s..at + r * s + w];
+				let row = &mut d[at + r * s..at + r * s + w];
 				for (o, &v) in row.iter_mut().zip(&src[r * w..r * w + w]) {
 					let v = i32::from(v);
 					let x = if log2wd >= 1 {
@@ -341,7 +397,7 @@ pub fn put_uni_scalar(
 					} else {
 						v * p.weight + p.offset
 					};
-					*o = x.clamp(0, max) as u16;
+					*o = P::px(x.clamp(0, max));
 				}
 			}
 		}
@@ -349,8 +405,8 @@ pub fn put_uni_scalar(
 }
 }
 
-crate::multiversion! {
 /// Scalar [`put_bi`].
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn put_bi_scalar(
 	dst: &mut Plane,
@@ -363,16 +419,32 @@ pub fn put_bi_scalar(
 	wp: Option<(Wp, Wp, u32)>,
 ) {
 	let s = dst.stride;
+	px!(mut dst, d => put_bi_scalar_px(&mut d[..], s, at, a, b, w, h, bit_depth, wp))
+}
+
+crate::multiversion! {
+#[allow(clippy::too_many_arguments)]
+fn put_bi_scalar_px<P: Pixel>(
+	d: &mut [P],
+	s: usize,
+	at: usize,
+	a: &[i16],
+	b: &[i16],
+	w: usize,
+	h: usize,
+	bit_depth: u32,
+	wp: Option<(Wp, Wp, u32)>,
+) {
 	let max = (1i32 << bit_depth) - 1;
 	let shift = 15 - bit_depth;
 	match wp {
 		None => {
 			let add = 1 << (shift - 1);
 			for r in 0..h {
-				let row = &mut dst.data[at + r * s..at + r * s + w];
+				let row = &mut d[at + r * s..at + r * s + w];
 				let (ra, rb) = (&a[r * w..r * w + w], &b[r * w..r * w + w]);
 				for ((o, &x), &y) in row.iter_mut().zip(ra).zip(rb) {
-					*o = ((i32::from(x) + i32::from(y) + add) >> shift).clamp(0, max) as u16;
+					*o = P::px(((i32::from(x) + i32::from(y) + add) >> shift).clamp(0, max));
 				}
 			}
 		}
@@ -380,11 +452,11 @@ pub fn put_bi_scalar(
 			let log2wd = denom + 14 - bit_depth;
 			let round = (p0.offset + p1.offset + 1) << log2wd;
 			for r in 0..h {
-				let row = &mut dst.data[at + r * s..at + r * s + w];
+				let row = &mut d[at + r * s..at + r * s + w];
 				let (ra, rb) = (&a[r * w..r * w + w], &b[r * w..r * w + w]);
 				for ((o, &x), &y) in row.iter_mut().zip(ra).zip(rb) {
 					let v = (i32::from(x) * p0.weight + i32::from(y) * p1.weight + round) >> (log2wd + 1);
-					*o = v.clamp(0, max) as u16;
+					*o = P::px(v.clamp(0, max));
 				}
 			}
 		}
@@ -402,7 +474,7 @@ mod tests {
 		for y in 0..16 {
 			for x in 0..16 {
 				let i = p.idx(x, y);
-				p.data[i] = (x * 10 + y) as u16;
+				p.set(i, (x * 10 + y) as u16);
 			}
 		}
 		p.extend_edges();

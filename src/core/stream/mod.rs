@@ -127,6 +127,17 @@ impl Stream {
 		}
 	}
 
+	/// A subtitle stream with no codec parameters yet.
+	pub fn subtitle(id: StreamId, codec: CodecId) -> Self {
+		let mut s = Self::video(id, 0, 0, "", codec);
+		s.kind = StreamKind::Subtitle;
+		s.time_base = TimeBase::new(1, 1000);
+		s.parameters.width = None;
+		s.parameters.height = None;
+		s.parameters.pixel_format = None;
+		s
+	}
+
 	pub fn audio(id: StreamId, sample_rate: u32, channels: u8, codec: CodecId) -> Self {
 		Self {
 			id,

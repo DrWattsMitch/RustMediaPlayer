@@ -16,8 +16,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 /// Hard upper bound on worker threads (FFmpeg caps frame threads at 16 too,
-/// `MAX_AUTO_THREADS`).
-pub const MAX_THREADS: usize = 16;
+/// `MAX_AUTO_THREADS`). 1 without the `threads` feature and on wasm, where
+/// `std::thread` can't spawn: every decoder, filter and the transcode
+/// pipeline then run on the calling thread.
+pub const MAX_THREADS: usize = if THREADS { 16 } else { 1 };
+
+/// Whether this build may start threads (the `threads` feature, and not
+/// wasm).
+pub const THREADS: bool = cfg!(all(feature = "threads", not(target_family = "wasm")));
 
 /// 0 = not set: use `RMP_THREADS` or the CPU count.
 static DEFAULT_THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -66,6 +72,44 @@ pub fn default_threads() -> usize {
 		Some(n) if n > 0 => n.min(MAX_THREADS),
 		_ => std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, MAX_THREADS),
 	}
+}
+
+/// Runs `f(index, part)` for every item of `parts`, on up to `workers`
+/// scoped threads (the calling thread is one of them). Each item is
+/// handled exactly once; workers take items in turn from a shared
+/// counter, so the results can't depend on the thread count.
+pub fn bands<T: Send>(workers: usize, parts: impl Iterator<Item = T>, f: impl Fn(usize, T) + Sync) {
+	let parts: Vec<T> = parts.collect();
+	let n = parts.len();
+	let workers = workers.clamp(1, n.max(1));
+	if workers == 1 {
+		for (i, p) in parts.into_iter().enumerate() {
+			f(i, p);
+		}
+		return;
+	}
+	// Each item behind its own lock so any worker can take it.
+	let items: Vec<Mutex<Option<T>>> = parts.into_iter().map(|p| Mutex::new(Some(p))).collect();
+	let next = AtomicUsize::new(0);
+	let run = || {
+		loop {
+			let i = next.fetch_add(1, Ordering::Relaxed);
+			let Some(slot) = items.get(i) else { break };
+			let part = match slot.lock() {
+				Ok(mut g) => g.take(),
+				Err(p) => p.into_inner().take(),
+			};
+			if let Some(part) = part {
+				f(i, part);
+			}
+		}
+	};
+	std::thread::scope(|scope| {
+		for _ in 1..workers {
+			scope.spawn(run);
+		}
+		run();
+	});
 }
 
 /// A counter that only grows. The writer calls [`Progress::report`]; readers
@@ -225,6 +269,7 @@ mod tests {
 	use super::*;
 
 	#[test]
+	#[cfg_attr(target_family = "wasm", ignore = "std::thread can't spawn on wasm")]
 	fn progress_wakes_waiters() {
 		let p = Arc::new(Progress::new(0));
 		let q = Arc::clone(&p);
@@ -257,6 +302,7 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg_attr(target_family = "wasm", ignore = "std::thread can't spawn on wasm")]
 	fn pool_survives_a_panicking_job() {
 		let pool = WorkerPool::new(1, "test-panic");
 		pool.submit(|| panic!("expected test panic"));

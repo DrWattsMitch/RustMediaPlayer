@@ -109,6 +109,9 @@ pub struct FrameHeader {
 	pub filter_level: u8,
 	pub sharpness: u8,
 	pub lf_delta_enabled: bool,
+	/// `mode_ref_delta_update`: this header changed the deltas (DXVA's
+	/// `mode_ref_delta_update`).
+	pub lf_delta_update: bool,
 	pub base_q: u8,
 	pub y_dc_delta: i8,
 	pub uv_dc_delta: i8,
@@ -301,7 +304,8 @@ pub fn parse_uncompressed(
 	h.filter_level = b.bits(6) as u8;
 	h.sharpness = b.bits(3) as u8;
 	h.lf_delta_enabled = b.bit();
-	if h.lf_delta_enabled && b.bit() {
+	h.lf_delta_update = h.lf_delta_enabled && b.bit();
+	if h.lf_delta_update {
 		for d in state.ref_deltas.iter_mut() {
 			if b.bit() {
 				*d = signed(&mut b, 6) as i8;

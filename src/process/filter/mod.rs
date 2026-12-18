@@ -9,6 +9,11 @@
 //! | [`Fps`] | `fps` | video, timing |
 //! | [`Overlay`] | `overlay` | video, two inputs |
 //! | [`Loudnorm`] | `loudnorm` | audio, EBU R128 |
+//! | [`Scale`], [`Format`] | `scale`, `format` | video, size / pixel format |
+//! | [`Flip`] | `hflip`, `vflip` | video |
+//! | [`Tonemap`] | `tonemap` (+ the `zscale` steps around it) | video, HDR → SDR |
+//! | [`Subtitles`] | `subtitles` | video, burn-in |
+//! | [`FilterGraph`] | `split`, `hstack`, `vstack`, labels, `;` | graphs |
 //!
 //! Chains use FFmpeg's syntax (`-vf "crop=iw/2:ih/2,pad=iw+20:ih+20:10:10"`):
 //! filters are separated by `,`, a filter's options follow `=` and are
@@ -16,8 +21,10 @@
 //! or `key=value`. A `'quoted'` string or a `\`-escaped character is taken
 //! literally. As a convenience beyond FFmpeg, `,` and `:` inside
 //! parentheses don't split, so `crop=min(iw\,ih):min(iw\,ih)` can be
-//! written `crop=min(iw,ih):min(iw,ih)`. Link labels (`[0:v]`, `[out]`) are
-//! accepted and ignored: a chain is linear.
+//! written `crop=min(iw,ih):min(iw,ih)`. A linear chain may carry the
+//! labels `[0:v]` (and `[1:v]` for `overlay`) in front and one output
+//! label at the end; anything more (several chains, `split`, stacks, other
+//! labels) is run as a [`FilterGraph`].
 //!
 //! A chain is configured once with its input ([`VideoLink`] or
 //! [`AudioSpec`]), which gives the output a downstream encoder is set up
@@ -28,20 +35,29 @@
 pub mod crop;
 pub mod ebur128;
 pub mod expr;
+pub mod font;
 pub mod fps;
+pub mod graph;
 pub mod loudnorm;
 pub mod overlay;
 pub mod pad;
 pub mod planes;
+pub mod scale;
+pub mod subtitles;
+pub mod tonemap;
 pub mod yadif;
 
 pub use crop::Crop;
 pub use ebur128::{EbuR128, LoudnessStats};
 pub use expr::Expr;
 pub use fps::{Fps, Rounding};
+pub use graph::FilterGraph;
 pub use loudnorm::Loudnorm;
 pub use overlay::{Overlay, VideoSource};
 pub use pad::{Pad, parse_color};
+pub use scale::{Flip, Format, Scale};
+pub use subtitles::Subtitles;
+pub use tonemap::Tonemap;
 pub use yadif::Yadif;
 
 use super::AudioSpec;
@@ -92,6 +108,16 @@ pub trait VideoFilter: Send {
 	/// For [`Overlay`]: the second input.
 	fn set_source(&mut self, _source: Box<dyn VideoSource>) -> bool {
 		false
+	}
+
+	/// Input files (1 and up) the filter reads besides the one it is fed.
+	fn inputs_needed(&self) -> Vec<usize> {
+		Vec::new()
+	}
+
+	/// Gives the filter input file `n`'s frames.
+	fn set_input(&mut self, n: usize, source: Box<dyn VideoSource>) -> bool {
+		n == 1 && self.set_source(source)
 	}
 }
 
@@ -235,7 +261,7 @@ fn strip_labels(mut s: &str) -> &str {
 /// Parses a chain such as `crop=640:480,yadif,fps=fps=30`.
 pub fn parse_chain(text: &str) -> std::result::Result<Vec<FilterDesc>, String> {
 	if split_top(text, &[';'])?.len() > 1 {
-		return Err("filter graphs with more than one chain (';') are not supported".into());
+		return Err("a chain can't contain ';' (use FilterGraph)".into());
 	}
 	let mut chain = Vec::new();
 	for part in split_top(text, &[','])? {
@@ -278,10 +304,19 @@ pub fn video_filter(desc: &FilterDesc) -> std::result::Result<Box<dyn VideoFilte
 		"yadif" | "deinterlace" => Box::new(Yadif::from_desc(desc)?),
 		"fps" => Box::new(Fps::from_desc(desc)?),
 		"overlay" => Box::new(Overlay::from_desc(desc)?),
+		"scale" => Box::new(Scale::from_desc(desc)?),
+		"format" => Box::new(Format::from_desc(desc)?),
+		"hflip" => Box::new(Flip::new(false)),
+		"vflip" => Box::new(Flip::new(true)),
+		"tonemap" => Box::new(Tonemap::from_desc(desc)?),
+		"subtitles" => Box::new(Subtitles::from_desc(desc)?),
 		"null" | "copy" => Box::new(Null),
+		"split" | "hstack" | "vstack" => {
+			return Err(format!("{}: only in a filter graph (-filter_complex)", desc.name));
+		}
 		other => {
 			return Err(format!(
-				"unknown video filter '{other}' (crop, pad, yadif, fps, overlay; scale with -s, pixel formats with -pix_fmt)"
+				"unknown video filter '{other}' (crop, pad, yadif, fps, overlay, scale, format, hflip, vflip, tonemap, subtitles; split, hstack, vstack in graphs)"
 			));
 		}
 	})
@@ -351,11 +386,31 @@ impl VideoChain {
 		Self { filters, input: None, output: None }
 	}
 
-	/// Parses and builds a `-vf` chain.
+	/// Parses and builds a `-vf` chain, or a filter graph (see
+	/// [`graph`]) wrapped as a one-filter chain.
 	pub fn parse(text: &str) -> std::result::Result<Self, String> {
+		if graph::is_complex(text)? {
+			return Ok(Self::new(vec![Box::new(FilterGraph::parse(text)?)]));
+		}
 		let filters =
 			parse_chain(text)?.iter().map(video_filter).collect::<std::result::Result<_, _>>()?;
 		Ok(Self::new(filters))
+	}
+
+	/// Input files (1 and up) the chain reads besides the one it is fed.
+	pub fn inputs_needed(&self) -> Vec<usize> {
+		let mut n: Vec<usize> = self.filters.iter().flat_map(|f| f.inputs_needed()).collect();
+		n.sort_unstable();
+		n.dedup();
+		n
+	}
+
+	/// Gives input file `n` to the filter that reads it.
+	pub fn set_input(&mut self, n: usize, source: Box<dyn VideoSource>) -> bool {
+		match self.filters.iter_mut().find(|f| f.inputs_needed().contains(&n)) {
+			Some(f) => f.set_input(n, source),
+			None => false,
+		}
 	}
 
 	pub fn is_empty(&self) -> bool {

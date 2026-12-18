@@ -49,7 +49,19 @@ pub struct SliceHeader {
 	pub pic_output: bool,
 	pub poc_lsb: u32,
 	pub short_term_rps: Option<ShortTermRps>,
-	/// Bits of the slice header's own st_ref_pic_set (0 when from SPS).
+	/// `short_term_ref_pic_set_sps_flag`: the short-term RPS is one of the
+	/// SPS's ([`Self::st_rps_idx`]) rather than coded in this header.
+	pub st_rps_from_sps: bool,
+	/// `short_term_ref_pic_set_idx` (when [`Self::st_rps_from_sps`]).
+	pub st_rps_idx: u32,
+	/// Bits of the slice header's own `st_ref_pic_set()`, 0 when it comes
+	/// from the SPS (VA's `st_rps_bits`, DXVA's
+	/// `wNumBitsForShortTermRPSInSlice`, Vulkan's
+	/// `NumBitsForSTRefPicSetInSlice`).
+	pub st_rps_bits: u32,
+	/// `NumDeltaPocs[RefRpsIdx]` when the slice header's RPS is predicted
+	/// from an SPS one, else 0 (DXVA's `ucNumDeltaPocsOfRefRpsIdx`).
+	pub st_rps_ref_num_delta_pocs: u32,
 	pub long_term: LongTermRefs,
 	pub temporal_mvp_enabled: bool,
 	pub sao_luma: bool,
@@ -180,20 +192,34 @@ pub fn parse(
 		has_msb: [false; 32],
 	};
 	let mut temporal_mvp_enabled = false;
+	let (mut st_rps_from_sps, mut st_rps_idx, mut st_rps_bits, mut st_rps_ref_num_delta_pocs) =
+		(false, 0, 0, 0);
 	if !is_idr(nal_type) {
 		poc_lsb = bs.bits(sps.log2_max_poc_lsb);
 		let from_sps = bs.bit();
+		st_rps_from_sps = from_sps;
 		if !from_sps {
 			let n = sps.short_term_rps.len();
+			let start = bs.pos();
+			// inter_ref_pic_set_prediction_flag, delta_idx_minus1: which SPS
+			// set the header's RPS is predicted from.
+			let mut peek = bs.clone();
+			if n != 0 && peek.bit() {
+				let ref_idx = n.checked_sub(peek.ue() as usize + 1);
+				st_rps_ref_num_delta_pocs =
+					ref_idx.and_then(|r| sps.short_term_rps.get(r)).map_or(0, |r| r.num_delta_pocs as u32);
+			}
 			short_term_rps = Some(
 				parse_short_term_rps(&mut bs, n, n, &sps.short_term_rps, true)
 					.map_err(|e| SliceError(e.0))?,
 			);
+			st_rps_bits = (bs.pos() - start) as u32;
 		} else {
 			check(!sps.short_term_rps.is_empty(), "hevc: no short-term rps in sps")?;
 			let n = sps.short_term_rps.len() as u32;
 			let bits = 32 - (n - 1).leading_zeros();
 			let idx = if n > 1 { bs.bits(bits) as usize } else { 0 };
+			st_rps_idx = idx as u32;
 			short_term_rps =
 				Some(sps.short_term_rps.get(idx).cloned().ok_or(SliceError("hevc: invalid rps idx"))?);
 		}
@@ -337,6 +363,10 @@ pub fn parse(
 		pic_output,
 		poc_lsb,
 		short_term_rps,
+		st_rps_from_sps,
+		st_rps_idx,
+		st_rps_bits,
+		st_rps_ref_num_delta_pocs,
 		long_term,
 		temporal_mvp_enabled,
 		sao_luma,

@@ -3,7 +3,9 @@
 //! translucent palette entries, then a clear); the DVB stream is FFmpeg's
 //! `dvbsub` encode of it in MPEG-TS. Each decoded page, composited on a
 //! black 720×576 canvas, must equal FFmpeg's own render of the stream
-//! (`overlay_reference.txt`) byte for byte.
+//! (`overlay_reference.txt`) byte for byte. The VobSub pair comes from
+//! `tools/gen_vobsub.py`; the VOB and Matroska files are FFmpeg's and
+//! mkvmerge's (zlib-compressed) remuxes of it.
 
 use crate::common::{fixture, memory};
 use rmp::container::mpegts::TsDemuxer;
@@ -23,7 +25,7 @@ fn reference(name: &str) -> Vec<u32> {
 	String::from_utf8(fixture("subtitles/overlay_reference.txt"))
 		.unwrap()
 		.lines()
-		.filter(|l| l.starts_with(name))
+		.filter(|l| l.split(' ').next() == Some(name))
 		.map(|l| {
 			u32::from_str_radix(l.rsplit(' ').next().unwrap().trim_start_matches("0x"), 16).unwrap()
 		})
@@ -52,7 +54,12 @@ fn composite(frame: &SubtitleFrame) -> Vec<u8> {
 }
 
 fn decode(demuxer: &mut dyn Demuxer) -> Vec<SubtitleFrame> {
-	let stream = demuxer.streams().by_kind(StreamKind::Subtitle)[0].clone();
+	decode_nth(demuxer, 0)
+}
+
+/// The frames of the `n`th subtitle stream.
+fn decode_nth(demuxer: &mut dyn Demuxer, n: usize) -> Vec<SubtitleFrame> {
+	let stream = demuxer.streams().by_kind(StreamKind::Subtitle)[n].clone();
 	let decoder = Resolver::new().decoder_for(&stream).unwrap();
 	let mut state = decoder.create_state(&stream.parameters);
 	let mut out = Vec::new();
@@ -110,4 +117,87 @@ fn pgs_in_matroska_matches_the_sup() {
 	let shown: Vec<u32> =
 		frames.iter().filter(|f| !f.bitmaps.is_empty()).map(|f| adler32(&composite(f))).collect();
 	assert_eq!(shown, want);
+}
+
+/// Track 0's two subpictures and track 1's one, as FFmpeg renders them.
+fn check_vobsub(demuxer: &mut dyn Demuxer, label: &str) {
+	let en = decode_nth(demuxer, 0);
+	let starts: Vec<f64> = en.iter().map(|f| (f.start_seconds() * 1000.0).round() / 1000.0).collect();
+	// Shown 45 * 1024 / 90000 s after the packet; the last SPU only stops
+	// the display, so it decodes to nothing.
+	assert_eq!(starts, [1.512, 3.5], "{label}");
+	assert_eq!(en[0].canvas, Some((720, 480)), "{label}");
+	let end = en[0].start_seconds() + en[0].duration.unwrap().as_seconds();
+	assert!((end - (1.0 + 132.0 * 1024.0 / 90000.0)).abs() < 2e-3, "{label}: ends at {end}");
+	let want = reference("vobsub");
+	assert_eq!(adler32(&composite(&en[0])), want[0], "{label}");
+	assert_eq!(adler32(&composite(&en[1])), want[1], "{label}");
+	// The decoder cropped the transparent margin of the second one.
+	assert_eq!(
+		(en[1].bitmaps[0].x, en[1].bitmaps[0].y, en[1].bitmaps[0].width),
+		(246, 384, 234),
+		"{label}"
+	);
+}
+
+fn check_vobsub_fr(demuxer: &mut dyn Demuxer, label: &str) {
+	let fr = decode_nth(demuxer, 1);
+	assert_eq!(fr.len(), 1, "{label}");
+	assert!((fr[0].start_seconds() - 4.0).abs() < 1e-6, "{label}: delay: applies");
+	assert_eq!(adler32(&composite(&fr[0])), reference("vobsub_fr")[0], "{label}");
+}
+
+#[test]
+fn vobsub_idx_sub_matches_ffmpeg() {
+	use rmp::container::vobsub::VobSubDemuxer;
+	let open = || {
+		VobSubDemuxer::new(
+			memory(fixture("subtitles/vobsub.idx")),
+			memory(fixture("subtitles/vobsub.sub")),
+		)
+		.unwrap()
+	};
+	let mut demuxer = open();
+	let streams = &demuxer.streams().streams;
+	assert_eq!(streams.len(), 2);
+	assert_eq!(streams[0].parameters.codec.id, "dvd_subtitle");
+	assert!(
+		String::from_utf8_lossy(&streams[0].parameters.extradata).contains("palette: 000000, f0f0f0")
+	);
+	assert_eq!(streams[1].metadata.title.as_deref(), Some("Francais"));
+	check_vobsub(&mut demuxer, "idx/sub");
+	check_vobsub_fr(&mut open(), "idx/sub");
+}
+
+#[test]
+fn vobsub_opens_by_name() {
+	let path = format!("{}/tests/fixtures/subtitles/vobsub.idx", env!("CARGO_MANIFEST_DIR"));
+	let mut input = rmp::io::Input::open(&path).unwrap();
+	check_vobsub(&mut input, "Input::open");
+}
+
+#[test]
+fn dvd_subpictures_in_vob_match_ffmpeg() {
+	use rmp::container::mpegps::demuxer::PsDemuxer;
+	let open = || PsDemuxer::new(memory(fixture("subtitles/vobsub.vob"))).unwrap();
+	let mut demuxer = open();
+	assert_eq!(demuxer.streams().by_kind(StreamKind::Subtitle).len(), 2);
+	// No palette in a bare VOB (it lives in the IFO): FFmpeg's greyscale
+	// guess, so only the timing and the shape are checked here.
+	let en = decode_nth(&mut demuxer, 0);
+	let starts: Vec<f64> = en.iter().map(|f| (f.start_seconds() * 1000.0).round() / 1000.0).collect();
+	assert_eq!(starts, [1.512, 3.5]);
+	assert_eq!(en[0].bitmaps[0].width, 400);
+	let fr = decode_nth(&mut open(), 1);
+	assert_eq!(fr.len(), 1);
+}
+
+#[test]
+fn vobsub_in_matroska_matches_ffmpeg() {
+	use rmp::container::mkv::demuxer::MkvDemuxer;
+	for name in ["vobsub.mks", "vobsub_zlib.mks"] {
+		let open = || MkvDemuxer::new(memory(fixture(&format!("subtitles/{name}")))).unwrap();
+		check_vobsub(&mut open(), name);
+		check_vobsub_fr(&mut open(), name);
+	}
 }

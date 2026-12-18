@@ -164,15 +164,24 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 		cur.mv[1] = [[0; 2]; 16];
 	}
 
-	/// The motion of macroblock `idx` (storage index) of the colocated
-	/// picture: read from the frame being decoded when it is the first
-	/// field of the current pair.
-	fn col_motion(&self, col: &RefPic<T>, idx: usize, row: usize) -> MbMotion {
+	/// Runs `f` on the motion of macroblock `idx` (storage index) of the
+	/// colocated picture, read in place (it is large to copy): from the
+	/// frame being decoded when it is the first field of the current pair.
+	fn with_col_motion<R>(
+		&self,
+		col: &RefPic<T>,
+		idx: usize,
+		row: usize,
+		f: impl FnOnce(&MbMotion) -> R,
+	) -> R {
 		if col.pic.id == self.cur_id {
-			return self.f.mbs.get(idx).map(MbInfo::motion).unwrap_or_default();
+			return f(&self.f.mbs.get(idx).map(MbInfo::motion).unwrap_or_default());
 		}
 		let data = &col.pic.data;
-		data.with(data.need_motion(row), |p| p.motion.get(idx).copied()).unwrap_or_default()
+		data.with(data.need_motion(row), |p| match p.motion.get(idx) {
+			Some(m) => f(m),
+			None => f(&MbMotion::default()),
+		})
 	}
 
 	/// The colocated 4x4 blocks of the current macroblock (8.4.1.2.1,
@@ -191,10 +200,10 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 		let probe = if col.pic.field_coded {
 			None
 		} else {
-			Some(self.col_motion(col, cur_row * w + self.mbx, cur_row))
+			Some(self.with_col_motion(col, cur_row * w + self.mbx, cur_row, |m| m.field))
 		};
 		// A field-coded colocated picture, or a field pair of an MBAFF one.
-		let col_field = probe.is_none_or(|m| m.field);
+		let col_field = probe.unwrap_or(true);
 		let scale = match (cur_field, col_field) {
 			(true, false) => VertScale::FrmToFld,
 			(false, true) => VertScale::FldToFrm,
@@ -207,29 +216,10 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 			let (x4, y4) = (idx % 4, idx / 4);
 			if inference { ((x4 / 2) * 3, (y4 / 2) * 3) } else { (x4, y4) }
 		};
-		let mut out = [ColBlock::default(); 16];
-		// Fetch at most two macroblocks.
-		let mut cache: [(usize, MbMotion); 2] = [(usize::MAX, MbMotion::default()); 2];
-		if let Some(m) = probe {
-			cache[0] = (cur_row * w + self.mbx, m);
-		}
-		let mut fetch = |s: &Self, idx: usize, row: usize| -> MbMotion {
-			for c in cache.iter() {
-				if c.0 == idx {
-					return c.1;
-				}
-			}
-			let m = s.col_motion(col, idx, row);
-			if cache[0].0 == usize::MAX {
-				cache[0] = (idx, m)
-			} else {
-				cache[1] = (idx, m)
-			}
-			m
-		};
-		for (idx, b) in out.iter_mut().enumerate() {
+		// Colocated macroblock row (storage), 4x4 block and 8x8 block of
+		// each 4x4 block: at most two macroblocks are read.
+		let at: [(usize, usize, usize); 16] = std::array::from_fn(|idx| {
 			let (xc, yc) = pos(idx);
-			// Colocated macroblock row (storage) and 4x4 row inside it.
 			let (row, y4) = match scale {
 				// Same structure; a field of a field-coded picture is read in
 				// its own parity (FFmpeg's col_fieldoff).
@@ -243,15 +233,28 @@ impl<'a, T: Pixel> SliceDecoder<'a, T> {
 				// with the closer count (8-188).
 				VertScale::FldToFrm => ((cur_row & !1) + fld_parity, 2 * (cur_row & 1) + yc / 2),
 			};
-			let m = fetch(self, row * w + self.mbx, row);
-			let blk = y4 * 4 + xc;
-			let b8 = (y4 / 2) * 2 + xc / 2;
-			*b = ColBlock {
-				intra: m.intra,
-				ref_idx: [m.ref_idx[0][b8], m.ref_idx[1][b8]],
-				ref_id: [m.ref_id[0][b8], m.ref_id[1][b8]],
-				mv: [m.mv[0][blk], m.mv[1][blk]],
-			};
+			(row, y4 * 4 + xc, (y4 / 2) * 2 + xc / 2)
+		});
+		let mut out = [ColBlock::default(); 16];
+		let mut done = 0u16;
+		for i in 0..16 {
+			if done & (1 << i) != 0 {
+				continue;
+			}
+			let row = at[i].0;
+			self.with_col_motion(col, row * w + self.mbx, row, |m| {
+				for (j, &(r, blk, b8)) in at.iter().enumerate().skip(i) {
+					if r == row {
+						out[j] = ColBlock {
+							intra: m.intra,
+							ref_idx: [m.ref_idx[0][b8], m.ref_idx[1][b8]],
+							ref_id: [m.ref_id[0][b8], m.ref_id[1][b8]],
+							mv: [m.mv[0][blk], m.mv[1][blk]],
+						};
+						done |= 1 << j;
+					}
+				}
+			});
 		}
 		(out, scale)
 	}

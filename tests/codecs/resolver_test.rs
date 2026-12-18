@@ -14,9 +14,9 @@ fn video(codec: &str) -> Stream {
 
 #[test]
 fn unknown_audio_codec_is_unsupported() {
-	let err = Resolver::new().decoder_for(&audio("dts")).err().expect("dts has no decoder");
+	let err = Resolver::new().decoder_for(&audio("cook")).err().expect("cook has no decoder");
 	match err {
-		Message::Unsupported(msg) => assert!(msg.contains("'dts'"), "{msg}"),
+		Message::Unsupported(msg) => assert!(msg.contains("'cook'"), "{msg}"),
 		other => panic!("expected Unsupported, got {other:?}"),
 	}
 }

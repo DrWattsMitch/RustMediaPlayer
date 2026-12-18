@@ -28,7 +28,7 @@
 //! | `.srt` | dropped | dropped | SubRip / WebVTT |
 //! | `.ass` / `.ssa` | dropped | dropped | ASS / SSA |
 //!
-//! RMP's encoders are AAC-LC, FLAC, PCM, H.264 (Constrained Baseline) and
+//! RMP's encoders are AAC-LC, Opus, MP3, Vorbis, FLAC, PCM, H.264 and
 //! raw video, so a transcode can produce those codecs; anything else is a
 //! stream copy. Video is "converted" by `-s`, `-pix_fmt`, `-b:v`, `-qp`,
 //! `-r` or `-vf`, or by naming a codec with `-c:v`; audio by `-ar`, `-ac`,
@@ -46,6 +46,8 @@ use crate::Message;
 use crate::codecs::aac::{self, AacEncoder};
 use crate::codecs::flac::FlacEncoder;
 use crate::codecs::h264::H264Encoder;
+use crate::codecs::mp3::encoder::Mp3Encoder;
+use crate::codecs::vorbis::encoder::VorbisEncoder;
 use crate::codecs::opus::OpusEncoder;
 use crate::codecs::pcm::PcmCodec;
 use crate::codecs::resilience::{ErrorPolicy, with_default_error_policy};
@@ -73,6 +75,11 @@ pub struct Options {
 	pub no_audio: bool,
 	pub no_video: bool,
 	pub no_subtitles: bool,
+	/// `-extract_cc`: add the closed captions in the video (CEA-608, and
+	/// CEA-708 when present) as SubRip subtitle streams; see
+	/// [`crate::container::captions`]. (FFmpeg reads them through the
+	/// `movie` source's `subcc` output.)
+	pub extract_cc: bool,
 	/// `-c:a`, `-c:v`, `-c:s`: codec name or `copy`.
 	pub audio_codec: Option<String>,
 	pub video_codec: Option<String>,
@@ -86,6 +93,8 @@ pub struct Options {
 	/// `-b:a`, `-b:v`: target bit rates in bits per second (`128k`, `2M`).
 	pub audio_bitrate: Option<u32>,
 	pub video_bitrate: Option<u32>,
+	/// `-q:a` / `-aq`: Vorbis quality (0-10).
+	pub audio_quality: Option<f32>,
 	/// `-qp`: constant H.264 quantiser (0-51).
 	pub qp: Option<u8>,
 	/// `-crf`: VP9 / AV1 quantizer on libvpx's and libaom's 0-63 scale.
@@ -98,6 +107,8 @@ pub struct Options {
 	pub bframes: Option<u32>,
 	/// `-refs`: H.264 reference pictures (1-16).
 	pub refs: Option<u32>,
+	/// `-slices`: H.264 slices per picture (0 = automatic).
+	pub slices: Option<u32>,
 	/// `-s WxH`, `-pix_fmt`, `-sws_flags`.
 	pub size: Option<(u32, u32)>,
 	pub pixel: Option<Pixel>,
@@ -180,7 +191,7 @@ pub fn parse_sample_format(name: &str) -> Option<(SampleFormat, SampleLayout)> {
 impl Options {
 	/// Options that take no value.
 	pub fn is_flag(option: &str) -> bool {
-		matches!(option, "-an" | "-vn" | "-sn" | "-xerror")
+		matches!(option, "-an" | "-vn" | "-sn" | "-xerror" | "-extract_cc")
 	}
 
 	/// `true` for every option [`Options::apply`] understands.
@@ -202,6 +213,8 @@ impl Options {
 					| "-compression_level"
 					| "-b:a"
 					| "-ab"
+					| "-q:a"
+					| "-aq"
 					| "-b:v"
 					| "-vb"
 					| "-qp"
@@ -211,6 +224,7 @@ impl Options {
 					| "-vprofile"
 					| "-bf"
 					| "-refs"
+					| "-slices"
 					| "-s"
 					| "-pix_fmt"
 					| "-sws_flags"
@@ -249,16 +263,24 @@ impl Options {
 			"-an" => self.no_audio = true,
 			"-vn" => self.no_video = true,
 			"-sn" => self.no_subtitles = true,
+			"-extract_cc" => self.extract_cc = true,
 			"-xerror" => self.error_policy = Some(ErrorPolicy::Strict),
 			// FFmpeg's encoder library names select RMP's own encoders.
 			"-c:a" | "-acodec" => {
 				let v = need()?;
-				self.audio_codec = Some(if v == "libopus" { "opus" } else { v }.to_string());
+				let v = match v {
+					"libopus" => "opus",
+					"libmp3lame" | "libshine" => "mp3",
+					"libvorbis" => "vorbis",
+					v => v,
+				};
+				self.audio_codec = Some(v.to_string());
 			}
 			"-c:v" | "-vcodec" => {
 				let v = need()?;
 				let v = match v {
 					"libx264" => "h264",
+					"libx265" | "h265" => "hevc",
 					"libvpx-vp9" => "vp9",
 					"libaom-av1" | "libsvtav1" | "librav1e" => "av1",
 					v => v,
@@ -323,6 +345,11 @@ impl Options {
 				);
 			}
 			"-b:a" | "-ab" => self.audio_bitrate = Some(parse_bitrate(need()?)?),
+			"-q:a" | "-aq" => {
+				let v = need()?;
+				let q = v.parse::<f32>().ok().filter(|q| (-1.0..=10.0).contains(q));
+				self.audio_quality = Some(q.ok_or_else(|| format!("invalid value for {option}: {v} (-1 to 10)"))?);
+			}
 			"-b:v" | "-vb" => self.video_bitrate = Some(parse_bitrate(need()?)?),
 			"-qp" => {
 				let v = need()?;
@@ -366,6 +393,14 @@ impl Options {
 					return Err(format!("-bf must be 0-8: {v}"));
 				}
 				self.bframes = Some(n);
+			}
+			"-slices" => {
+				let v = need()?;
+				let n = number(v)?;
+				if n > crate::codecs::h264::encoder::MAX_SLICES {
+					return Err(format!("-slices must be 0-32: {v}"));
+				}
+				self.slices = Some(n);
 			}
 			"-refs" => {
 				let v = need()?;
@@ -487,11 +522,11 @@ impl Options {
 		if filters.is_empty() {
 			return Ok(None);
 		}
-		if filters.needs_source() {
-			let path = self.extra_inputs.first().ok_or(Message::Other(
-				"overlay needs a second input: add -i <overlay> after the main input",
+		for n in filters.inputs_needed() {
+			let path = self.extra_inputs.get(n - 1).ok_or(Message::Other(
+				"the filters need another input: add -i <file> after the main input (overlay, [1:v], [2:v]...)",
 			))?;
-			filters.set_source(Box::new(InputSource::spawn(path.clone())));
+			filters.set_input(n, Box::new(InputSource::spawn(path.clone())));
 		}
 		Ok(Some(filters))
 	}
@@ -740,9 +775,26 @@ fn audio_target(stream: &Stream, codec: &str, o: &Options) -> Result<(Stream, Au
 		out.parameters.extradata = encoder.extradata(&out.parameters)?;
 		out.parameters.bitrate = Some(encoder.bitrate_for(&out.parameters));
 		(SampleFormat::F32, SampleLayout::Interleaved)
+	} else if codec == "vorbis" {
+		let encoder = VorbisEncoder::new(StreamId(0))
+			.with_quality(o.audio_quality)
+			.with_bitrate(o.audio_bitrate);
+		out.parameters.extradata = encoder.extradata(&out.parameters)?;
+		out.parameters.bitrate = Some(encoder.bitrate_for(&out.parameters));
+		(SampleFormat::F32, SampleLayout::Interleaved)
+	} else if codec == "mp3" {
+		if !matches!(rate, 32_000 | 44_100 | 48_000) {
+			return Err(Message::Codec("the mp3 encoder codes 32, 44.1 or 48 kHz (use -ar 44100)"));
+		}
+		if channels > 2 {
+			return Err(Message::Codec("the mp3 encoder codes 1 or 2 channels (use -ac 2)"));
+		}
+		let encoder = Mp3Encoder::new(StreamId(0)).with_bitrate(o.audio_bitrate);
+		out.parameters.bitrate = Some(encoder.bitrate_for(&out.parameters));
+		(SampleFormat::F32, SampleLayout::Interleaved)
 	} else {
 		let pcm = PcmCodec::from_id(codec).ok_or(Message::Codec(
-			"unsupported audio codec: RMP encodes aac, opus, flac and pcm_* (or use -c:a copy)",
+			"unsupported audio codec: RMP encodes aac, opus, mp3, vorbis, flac and pcm_* (or use -c:a copy)",
 		))?;
 		(pcm.sample_format(), SampleLayout::Interleaved)
 	};
@@ -750,6 +802,14 @@ fn audio_target(stream: &Stream, codec: &str, o: &Options) -> Result<(Stream, Au
 	// those samples (see `gapless_of`), and the encoder states its own.
 	out.metadata.raw.remove("encoder_delay");
 	out.metadata.raw.remove("encoder_padding");
+	out.metadata.raw.remove(crate::container::mp3::demuxer::LAME_TAG_KEY);
+	if codec == "mp3" {
+		// The priming; the MP3 muxer writes it as a LAME tag.
+		out.metadata.raw.insert(
+			"encoder_delay".into(),
+			RawValue::String(crate::codecs::mp3::encoder::ENCODER_DELAY.to_string()),
+		);
+	}
 	if codec == "aac" {
 		// The encoder's priming; the MP4 muxer turns it into an edit list.
 		out
@@ -821,7 +881,8 @@ fn default_audio(ext: &str, stream: &Stream, options: &Options) -> Option<&'stat
 		_ if is_ts(ext) || is_hls(ext) => "aac",
 		"wav" => "pcm_s16le",
 		"flac" => "flac",
-		"mp3" => "copy",
+		"mp3" if matches!(codec, "mp3" | "mp2" | "mp1") => "copy",
+		"mp3" => "mp3",
 		"mp4" | "m4a" | "mov" if muxer_supports(codec) => "copy",
 		"mp4" | "m4a" | "mov" => "aac",
 		"mkv" | "mka" | "mks" if matroska_holds(stream, false) => "copy",
@@ -837,6 +898,11 @@ fn default_audio(ext: &str, stream: &Stream, options: &Options) -> Option<&'stat
 /// Whether a container takes video / subtitle streams by default.
 fn keeps_video(ext: &str) -> bool {
 	matches!(ext, "y4m" | "mp4" | "mov" | "mkv" | "webm") || is_ts(ext) || is_hls(ext)
+}
+
+/// Outputs that hold one subtitle stream.
+fn single_subtitle_file(ext: &str) -> bool {
+	matches!(ext, "srt" | "vtt" | "webvtt" | "ass" | "ssa")
 }
 
 fn keeps_subtitles(ext: &str, stream: &Stream) -> bool {
@@ -871,6 +937,9 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 	let mut summary = Summary::default();
 
 	let mut demuxer = Input::open(input)?;
+	if options.extract_cc {
+		demuxer = demuxer.with_decoded_captions()?;
+	}
 	let mut muxer = match &options.format {
 		Some(format) => Output::create_as(output, format)?,
 		None => Output::create(output)?,
@@ -923,11 +992,7 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 					// Resampling or remixing means re-encoding (as in FFmpeg).
 					default = match ext.as_str() {
 						"webm" | "opus" => "opus",
-						"mp3" => {
-							return Err(Message::Codec(
-								"-ar/-ac/-sample_fmt need re-encoding, and RMP has no encoder for this container's audio",
-							));
-						}
+						"mp3" => "mp3",
 						"mp4" | "m4a" | "mov" => "aac",
 						e if is_ts(e) || is_hls(e) => "aac",
 						_ => "flac",
@@ -963,6 +1028,14 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 						Box::new(AacEncoder::new(out_id).with_bitrate(options.audio_bitrate))
 					} else if codec == "opus" {
 						Box::new(OpusEncoder::new(out_id).with_bitrate(options.audio_bitrate))
+					} else if codec == "mp3" {
+						Box::new(Mp3Encoder::new(out_id).with_bitrate(options.audio_bitrate))
+					} else if codec == "vorbis" {
+						Box::new(
+							VorbisEncoder::new(out_id)
+								.with_quality(options.audio_quality)
+								.with_bitrate(options.audio_bitrate),
+						)
 					} else {
 						resolver.encoder_for(&out).ok_or("no encoder")?
 					};
@@ -1034,9 +1107,9 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 					routes.insert(stream.id, Route::Copy { out: out_id });
 					summary.streams.push(format!("stream {}: video {codec_in} (copy)", stream.id.0));
 				} else {
-					if !matches!(codec.as_str(), "rawvideo" | "h264" | "vp9" | "av1") {
+					if !matches!(codec.as_str(), "rawvideo" | "h264" | "hevc" | "vp9" | "av1") {
 						return Err(Message::Codec(
-							"RMP encodes h264, vp9, av1 and rawvideo (or use -c:v copy)",
+							"RMP encodes h264, hevc, vp9, av1 and rawvideo (or use -c:v copy)",
 						));
 					}
 					#[cfg(not(feature = "av1"))]
@@ -1063,6 +1136,8 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 					// yadif's send_field) the encoder is set up for.
 					let mut chain = options.video_chain()?;
 					let mut filtered = (p.width.unwrap_or(0), p.height.unwrap_or(0));
+					// The pixel format the filters produce (format, tonemap).
+					let mut filtered_pixel = None;
 					if let Some(chain) = chain.as_mut() {
 						// Compressed streams often don't state the pixel format
 						// before decoding: 8-bit 4:2:0 is the usual one (the
@@ -1072,6 +1147,7 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 							let link = VideoLink::new(filtered.0, filtered.1, in_pixel, Some(frame_tb));
 							let out = chain.configure(&link)?;
 							filtered = (out.width, out.height);
+							filtered_pixel = Some(out.pixel.clone());
 							frame_tb = out.frame_time_base.unwrap_or(frame_tb);
 						} else if let Some(rate) = options.frame_rate {
 							frame_tb = TimeBase::new(rate.1, rate.0);
@@ -1083,7 +1159,7 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 						let yuv420p = Pixel::from_name("yuv420p").unwrap_or_default();
 						if options.pixel.as_ref().is_some_and(|p| *p != yuv420p) {
 							return Err(Message::Codec(
-								"the h264, vp9 and av1 encoders support only -pix_fmt yuv420p",
+								"the h264, hevc, vp9 and av1 encoders support only -pix_fmt yuv420p",
 							));
 						}
 						yuv420p
@@ -1091,6 +1167,7 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 						options
 							.pixel
 							.clone()
+							.or(filtered_pixel)
 							.or_else(|| p.pixel_format.as_deref().and_then(Pixel::from_name))
 							.unwrap_or_default()
 					};
@@ -1129,10 +1206,20 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 							.with_profile(options.profile)
 							.with_bframes(options.bframes)
 							.with_refs(options.refs)
+							.with_slices(options.slices)
 							.with_time_base(out.time_base);
 						out.parameters.extradata = h264.extradata(&out.parameters)?;
 						out.parameters.bitrate = options.video_bitrate;
 						Box::new(h264)
+					} else if codec == "hevc" {
+						let hevc = crate::codecs::hevc::HevcEncoder::new(out_id)
+							.with_rate(options.qp, options.video_bitrate)
+							.with_gop(options.gop)
+							.with_slices(options.slices)
+							.with_time_base(out.time_base);
+						out.parameters.extradata = hevc.extradata(&out.parameters)?;
+						out.parameters.bitrate = options.video_bitrate;
+						Box::new(hevc)
 					} else if codec == "vp9" {
 						out.parameters.bitrate = options.video_bitrate;
 						Box::new(
@@ -1173,7 +1260,14 @@ fn transcode_with(input: &str, output: &str, options: &Options, threads: usize) 
 				}
 				next_out += 1;
 			}
-			StreamKind::Subtitle if !options.no_subtitles && keeps_subtitles(&ext, stream) => {
+			// Text subtitle files hold one stream: the first (FFmpeg picks
+			// one subtitle stream by default too).
+			StreamKind::Subtitle
+				if !options.no_subtitles
+					&& keeps_subtitles(&ext, stream)
+					&& !(single_subtitle_file(&ext)
+						&& summary.streams.iter().any(|s| s.contains(": subtitle "))) =>
+			{
 				if options.subtitle_codec.as_deref().is_some_and(|c| c != "copy") {
 					return Err(Message::Codec("subtitles can only be copied (-c:s copy)"));
 				}
@@ -1600,6 +1694,7 @@ mod tests {
 	/// The pipelined transcode writes exactly the bytes of the serial one
 	/// (with the codecs' own thread count held fixed).
 	#[test]
+	#[cfg_attr(target_family = "wasm", ignore = "std::thread can't spawn on wasm")]
 	fn pipelined_transcode_is_byte_identical() {
 		let dir = tempfile::tempdir().unwrap();
 		let cases: [(&str, &str, &[&str]); 4] = [
@@ -1631,13 +1726,16 @@ mod tests {
 	/// independent of the decoders' thread count (frame threads delay video
 	/// by `threads - 1` packets).
 	#[test]
+	#[cfg_attr(target_family = "wasm", ignore = "std::thread can't spawn on wasm")]
 	fn output_is_byte_identical_across_thread_counts() {
 		let dir = tempfile::tempdir().unwrap();
-		let cases: [(&str, &str, &[&str]); 4] = [
+		let cases: [(&str, &str, &[&str]); 6] = [
 			("mp4/h264_bframes_aac.mp4", "mkv", &["-c:v", "h264", "-c:a", "flac"]),
 			("mp4/h264_bframes_aac.mp4", "mp4", &["-c:v", "h264", "-c:a", "aac"]),
 			("mp4/h264_bframes_aac.mp4", "ts", &["-c:v", "h264", "-c:a", "aac"]),
 			("mp4/h264_bframes_aac.mp4", "mkv", &["-c:v", "copy", "-c:a", "flac"]),
+			("mp4/h264_bframes_aac.mp4", "mp4", &["-c:v", "libx265", "-c:a", "aac"]),
+			("mp4/h264_bframes_aac.mp4", "ts", &["-c:v", "hevc", "-slices", "2", "-c:a", "aac"]),
 		];
 		for (i, (input, ext, args)) in cases.iter().enumerate() {
 			let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
@@ -1664,6 +1762,7 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg_attr(target_family = "wasm", ignore = "std::thread can't spawn on wasm")]
 	fn pipelined_transcode_reports_decode_errors() {
 		// A truncated input fails the same way with and without the pipeline.
 		let dir = tempfile::tempdir().unwrap();

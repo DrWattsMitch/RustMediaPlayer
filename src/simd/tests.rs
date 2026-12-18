@@ -210,6 +210,8 @@ fn level_never_exceeds_hardware() {
 }
 
 #[test]
+// Needs unwinding (wasm builds abort on panic).
+#[cfg_attr(panic = "abort", ignore)]
 fn short_slices_panic_instead_of_reading_out_of_bounds() {
 	assert!(std::panic::catch_unwind(|| U8x16::load(&[0u8; 15])).is_err());
 	assert!(std::panic::catch_unwind(|| U8x16::load8(&[0u8; 7])).is_err());

@@ -39,7 +39,7 @@ mod residual;
 mod simd;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod simd256;
-mod tables;
+pub(crate) mod tables;
 mod transform;
 
 pub use decoder::{DecodedPicture, Picture, Plane, Vp9Decoder, Vp9DecoderState};

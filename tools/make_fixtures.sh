@@ -395,8 +395,13 @@ ff -i mpegps/dvd_lpcm.vob -map 0:a -f s16le mpegps/dvd_lpcm.ffmpeg.s16le
 python3 ../../tools/gen_pgs_sup.py subtitles/pgs_720x576.sup 720 576
 ff -i subtitles/pgs_720x576.sup -map 0 -c copy -f matroska subtitles/pgs.mks
 ff -i subtitles/pgs_720x576.sup -c:s dvbsub -f mpegts mpegts/dvb_subtitles.ts
+python3 ../../tools/gen_vobsub.py subtitles/vobsub
+ff -i subtitles/vobsub.idx -map 0 -c copy -f vob subtitles/vobsub.vob
+ff -i subtitles/vobsub.idx -map 0 -c copy -f matroska subtitles/vobsub.mks
+mkvmerge -q -o subtitles/vobsub_zlib.mks subtitles/vobsub.idx # zlib content compression
 # subtitles/overlay_reference.txt: adler32 of FFmpeg's rgb24 render of each
-# stream (see the file's header) at frames 5 and 40 (.sup) and 5 (DVB).
+# stream (see the file's header) at frames 5 and 40 (.sup) 5 (DVB),
+# 40 and 88 (vobsub.idx track 0) and 101 (track 1, [0:s:1]) on 720x480.
 
 # Images: 60x36 testsrc2 saved by Pillow (JPEG variants, PNG palettes) and
 # ImageMagick (restart intervals, 16-bit Adam7); image/reference.txt holds
@@ -426,3 +431,78 @@ if [ -f /tmp/vp9_tagged.mkv ]; then
 	ff -i /tmp/vp9_tagged.mkv -c copy hdr/vp9_ffmpeg_mdcv.mp4
 	ff -i hdr/vp9_ffmpeg_mdcv.mp4 -c copy hdr/vp9_ffmpeg_mastering.mkv
 fi
+
+# --- AVI, FLV and MPEG-4 Part 2 ---------------------------------------------
+# Needs FFmpeg with libxvid, libx264, libx265 and libmp3lame. References come
+# from FFmpeg's C path with one thread: its frame threads can decode
+# interlaced direct-mode B macroblocks differently (a stale field MV table).
+mkdir -p avi flv mpeg4
+S="-f lavfi -i testsrc2=s=176x144:r=25:d=0.8"
+ff $S -f lavfi -i sine=f=440:d=0.8:sample_rate=44100 -c:v libxvid -bf 2 -g 12 -c:a libmp3lame -b:a 64k \
+	avi/xvid_packed_mp3.avi
+ff $S -f lavfi -i sine=f=440:d=0.8:sample_rate=22050 -c:v mpeg4 -q:v 5 -flags +qpel+mv4 -bf 2 -g 12 \
+	-c:a pcm_s16le avi/mpeg4_qpel_pcm.avi
+ff $S -f lavfi -i sine=f=440:d=0.8:sample_rate=44100 -c:v libx264 -bf 2 -g 12 -pix_fmt yuv420p -c:a aac -b:a 64k \
+	-flvflags add_keyframe_index flv/h264_aac.flv
+ff $S -f lavfi -i sine=f=440:d=0.8:sample_rate=44100 -c:v libx265 -pix_fmt yuv420p \
+	-x265-params log-level=error:keyint=12 -c:a libmp3lame -b:a 64k flv/hevc_mp3.flv
+ff $S -f lavfi -i sine=f=440:d=0.8:sample_rate=44100 -c:v flv1 -q:v 8 -g 12 -c:a pcm_u8 -ar 11025 flv/flv1_pcm.flv
+ff -f lavfi -i testsrc2=s=176x144:r=50:d=0.4 -vf tinterlace=4 -c:v mpeg4 -flags +ildct+ilme -bf 2 -g 6 \
+	mpeg4/interlaced.mkv
+ff $S -vf "rotate=t*0.3:c=black,scale=176:144" -c:v libxvid -gmc 1 -bf 0 -g 50 mpeg4/xvid_gmc.avi
+for f in avi/*.avi mpeg4/* flv/h264_aac.flv flv/hevc_mp3.flv; do
+	case "$f" in *.framecrc) continue ;; esac
+	ff -cpuflags 0 -threads 1 -i "$f" -map 0:v -f framecrc "${f%.*}.framecrc"
+done
+for f in avi/*.avi flv/*.flv; do
+	ffprobe -v error -show_entries packet=stream_index,pts_time,flags,size -of csv=p=0 "$f" > "${f%.*}.packets.csv"
+done
+
+# --- DTS core ----------------------------------------------------------------
+# FFmpeg's encoder plus random-but-valid streams from tools/gen_dts_stream.py
+# (needs the FFmpeg source tree for its Huffman tables). References are the
+# bit-exact fixed-point decode, as interleaved s32 framecrc.
+mkdir -p dts
+FFMPEG_SRC=${FFMPEG_SRC:?set FFMPEG_SRC to an FFmpeg 6.1 source tree} FRAMES=4 \
+	python3 ../../tools/gen_dts_stream.py 10 dts/random_joint_lfe.dts
+FFMPEG_SRC=$FFMPEG_SRC FRAMES=4 python3 ../../tools/gen_dts_stream.py 16 dts/random_crc_le14.dts le14
+ff -f lavfi -i "anoisesrc=d=0.3:a=0.3:r=48000" \
+	-af "pan=5.1|c0=c0|c1=0.5*c0|c2=0.8*c0|c3=0.3*c0|c4=0.6*c0|c5=0.2*c0" -c:a dca -strict -2 -f dts dts/ffmpeg_5.1.dts
+for f in dts/*.dts; do
+	ff -flags +bitexact -core_only 1 -f dts -i "$f" -c:a pcm_s32le -f framecrc "${f%.dts}.framecrc"
+done
+
+# --- Dolby TrueHD / MLP --------------------------------------------------------
+# FFmpeg's encoders: a two-substream 5.1 TrueHD stream, a 44.1 kHz 4.1 one
+# with coarse LPC coefficients and a 16-bit MLP stream with a header every
+# 8 units. References are interleaved framecrc (lossless, so exact).
+mkdir -p mlp
+SRC="aevalsrc='0.3*sin(2*PI*(220+110*ch)*t)+0.15*random(0)*sin(9*t*(ch+1))+0.02*random(1)':d=0.12"
+ff -f lavfi -i "$SRC:s=48000:c=5.1(side)" -c:a truehd -sample_fmt s32p -strict -2 mlp/ffmpeg_5.1.thd
+ff -f lavfi -i "$SRC:s=44100:c=4.1" -c:a truehd -sample_fmt s32p -lpc_coeff_precision 4 -strict -2 mlp/ffmpeg_4.1_44k.thd
+ff -f lavfi -i "$SRC:s=48000:c=5.1" -c:a mlp -sample_fmt s16p -max_interval 8 -strict -2 mlp/ffmpeg_5.1_s16.mlp
+ff -i mlp/ffmpeg_5.1.thd -c:a pcm_s32le -f framecrc mlp/ffmpeg_5.1.framecrc
+ff -i mlp/ffmpeg_4.1_44k.thd -c:a pcm_s32le -f framecrc mlp/ffmpeg_4.1_44k.framecrc
+ff -i mlp/ffmpeg_5.1_s16.mlp -c:a pcm_s16le -f framecrc mlp/ffmpeg_5.1_s16.framecrc
+ffprobe -v error -select_streams a:0 -show_entries packet=pts_time,size,flags -of csv=p=0 \
+	mlp/ffmpeg_5.1.thd > mlp/ffmpeg_5.1.packets.csv
+
+# --- ASF / WMA -------------------------------------------------------------------
+# MPEG-4 video with WMA v2 in small (600-byte) data packets, so video objects
+# are fragmented; WMV2 with WMA v1; and WMA-only files, one with noise
+# coding. WMA is floating point, so its references are s16 PCM, compared to
+# within one step.
+mkdir -p asf
+ff -f lavfi -i testsrc=s=128x96:r=15:d=1.5 -f lavfi -i "sine=f=500:d=1.5:r=44100" \
+	-c:v mpeg4 -g 8 -bf 1 -c:a wmav2 -b:a 64k -packetsize 600 asf/mpeg4_wmav2.asf
+ff -f lavfi -i testsrc=s=128x96:r=15:d=1 -f lavfi -i "sine=f=700:d=1:r=22050" \
+	-c:v wmv2 -c:a wmav1 -b:a 32k asf/wmv2_wmav1.wmv
+WSRC="aevalsrc='0.3*sin(2*PI*(330+200*ch)*t*(1+0.1*sin(9*t)))+0.2*random(0)*sin(7*t)':d=0.3"
+ff -f lavfi -i "$WSRC:s=44100:c=stereo" -c:a wmav2 -b:a 128k asf/wmav2_128k.wma
+ff -f lavfi -i "$WSRC:s=44100:c=stereo" -c:a wmav2 -b:a 32k asf/wmav2_32k_noise.wma
+ff -f lavfi -i "$WSRC:s=22050:c=stereo" -c:a wmav1 -b:a 32k asf/wmav1_22k.wma
+for f in asf/*.asf asf/*.wmv asf/*.wma; do
+	ffprobe -v error -show_entries packet=stream_index,dts_time,size,flags -of csv=p=0 "$f" > "${f%.*}.packets.csv"
+done
+for f in asf/*.wma; do ff -i "$f" -f s16le "${f%.wma}.s16"; done
+ff -i asf/mpeg4_wmav2.asf -map 0:v -f framecrc asf/mpeg4_wmav2.framecrc

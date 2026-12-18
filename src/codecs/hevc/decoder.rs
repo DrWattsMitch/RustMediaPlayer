@@ -7,7 +7,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use super::ctu::{PicState, SliceDecoder, SliceRefs};
-use super::picture::{Frame, FrameRef, MvField, PlanePool, RefInfo, RefPic, picture_planes};
+use super::picture::{
+	Frame, FrameRef, MvField, PlanePool, RefInfo, RefPic, Samples, picture_planes,
+};
 use super::ps::{Layout, MAX_PPS, MAX_SPS, Pps, Sps};
 use super::slice::{self, SliceHeader, SliceType, is_idr, is_irap, nal};
 use super::wpp::{self, Workspaces};
@@ -501,6 +503,8 @@ impl HevcDecoderState {
 			cur.refs_of_slice.clone().ok_or(HevcError("hevc: dependent slice without lists"))?
 		} else {
 			let r = Arc::new(build_lists(cur, &sh)?);
+			#[cfg(test)]
+			ref_list_trace::record(cur.poc, &r);
 			cur.refs_of_slice = Some(r.clone());
 			r
 		};
@@ -709,6 +713,7 @@ impl HevcDecoderState {
 					&& f.planes[0].height == sps.height as usize
 					&& f.log2_ctb_size == sps.log2_ctb_size
 					&& f.chroma_format == sps.chroma_format_idc
+					&& f.planes[0].is8() == (sps.bit_depth == 8)
 			});
 			k.map(|k| Box::new(pool.swap_remove(k)))
 		};
@@ -1073,17 +1078,22 @@ fn crop_samples(f: &Frame, crop: [u32; 4]) -> Vec<u8> {
 		let (x0, y0, pw, ph) = if c == 0 { (l, t, w, h) } else { (l >> hs, t >> vs, w >> hs, h >> vs) };
 		for y in 0..ph {
 			let at = p.idx(x0 as isize, (y0 + y) as isize);
-			let row = &p.data[at..at + pw];
 			let (dst, rest) = out.split_at_mut(pw * bytes);
 			out = rest;
 			// Plain zipped loops, so the compiler vectorizes them.
-			if wide {
-				for (d, &v) in dst.chunks_exact_mut(2).zip(row) {
-					d.copy_from_slice(&v.to_le_bytes());
-				}
-			} else {
-				for (d, &v) in dst.iter_mut().zip(row) {
-					*d = v as u8;
+			match &p.data {
+				Samples::U8(d) => dst.copy_from_slice(&d[at..at + pw]),
+				Samples::U16(d) => {
+					let row = &d[at..at + pw];
+					if wide {
+						for (d, &v) in dst.chunks_exact_mut(2).zip(row) {
+							d.copy_from_slice(&v.to_le_bytes());
+						}
+					} else {
+						for (d, &v) in dst.iter_mut().zip(row) {
+							*d = v as u8;
+						}
+					}
 				}
 			}
 		}
@@ -1099,5 +1109,43 @@ mod tests {
 	fn row_threads_start_at_eight_threads() {
 		assert_eq!([1, 2, 4, 7].map(default_rows), [1; 4]);
 		assert_eq!([8, 14, 16].map(default_rows), [2; 3]);
+	}
+}
+
+/// Test hook: the reference lists of every independent slice segment, as
+/// (current POC, [(POC, long-term)] per list), for the hardware front end's
+/// tests (`hw::hevc`).
+#[cfg(test)]
+pub(crate) mod ref_list_trace {
+	use std::cell::RefCell;
+
+	use super::SliceRefs;
+
+	pub type Lists = [Vec<(i32, bool)>; 2];
+
+	thread_local! {
+		static LOG: RefCell<Option<Vec<(i32, Lists)>>> = const { RefCell::new(None) };
+	}
+
+	/// Starts recording on this thread.
+	pub fn start() {
+		LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+	}
+
+	pub(super) fn record(poc: i32, refs: &SliceRefs) {
+		LOG.with(|log| {
+			if let Some(log) = log.borrow_mut().as_mut() {
+				let list = |l: usize| {
+					(0..refs.list[l].len())
+						.map(|i| (refs.info.poc[l][i], refs.info.long_term[l][i]))
+						.collect()
+				};
+				log.push((poc, [list(0), list(1)]));
+			}
+		});
+	}
+
+	pub fn take() -> Vec<(i32, Lists)> {
+		LOG.with(|log| log.borrow_mut().take().unwrap_or_default())
 	}
 }

@@ -12,6 +12,7 @@
 mod bits;
 pub mod codebook;
 pub mod decoder;
+pub mod encoder;
 mod floor;
 pub mod parser;
 mod residue;

@@ -309,3 +309,66 @@ path = "fuzz_targets/vfw_header.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "demux_avi"
+path = "fuzz_targets/demux_avi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_flv"
+path = "fuzz_targets/demux_flv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_dts"
+path = "fuzz_targets/demux_dts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_mlp"
+path = "fuzz_targets/demux_mlp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_asf"
+path = "fuzz_targets/demux_asf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_mpeg4"
+path = "fuzz_targets/decode_mpeg4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_dts"
+path = "fuzz_targets/decode_dts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_mlp"
+path = "fuzz_targets/decode_mlp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_wma"
+path = "fuzz_targets/decode_wma.rs"
+test = false
+doc = false
+bench = false

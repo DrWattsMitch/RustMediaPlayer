@@ -78,8 +78,9 @@ pub fn bin_cost(s: u8, bin: bool) -> u32 {
 }
 
 /// A sink for CABAC bins: the real encoder or the cost estimator.
-pub trait Bins {
-	fn states(&self) -> &[u8; NUM_CTX];
+/// `N` is the number of contexts (460 for H.264, 179 for HEVC).
+pub trait Bins<const N: usize = NUM_CTX> {
+	fn states(&self) -> &[u8; N];
 	fn decision(&mut self, ctx_idx: usize, bin: bool);
 	fn bypass(&mut self, bin: bool);
 	fn terminate(&mut self, bin: bool);
@@ -87,19 +88,19 @@ pub trait Bins {
 
 /// The arithmetic encoder of §9.3.4.2, writing into a [`BitWriter`].
 #[derive(Debug, Clone)]
-pub struct CabacWriter {
+pub struct CabacWriter<const N: usize = NUM_CTX> {
 	low: u32,
 	range: u32,
 	outstanding: u32,
 	first: bool,
-	pub states: [u8; NUM_CTX],
+	pub states: [u8; N],
 	pub w: BitWriter,
 }
 
-impl CabacWriter {
+impl<const N: usize> CabacWriter<N> {
 	/// Starts slice data: `w` holds the slice header; it is padded with
 	/// `cabac_alignment_one_bit`s first (7.3.4).
-	pub fn new(mut w: BitWriter, states: [u8; NUM_CTX]) -> Self {
+	pub fn new(mut w: BitWriter, states: [u8; N]) -> Self {
 		while !w.is_aligned() {
 			w.bit(true);
 		}
@@ -144,8 +145,8 @@ impl CabacWriter {
 	}
 }
 
-impl Bins for CabacWriter {
-	fn states(&self) -> &[u8; NUM_CTX] {
+impl<const N: usize> Bins<N> for CabacWriter<N> {
+	fn states(&self) -> &[u8; N] {
 		&self.states
 	}
 
@@ -197,14 +198,14 @@ impl Bins for CabacWriter {
 
 /// Context-state machine that only accumulates the cost of the bins.
 #[derive(Debug, Clone)]
-pub struct CabacCost {
-	pub states: [u8; NUM_CTX],
+pub struct CabacCost<const N: usize = NUM_CTX> {
+	pub states: [u8; N],
 	/// Accumulated cost in 1/256 bit.
 	pub cost: u32,
 }
 
-impl CabacCost {
-	pub fn new(states: &[u8; NUM_CTX]) -> Self {
+impl<const N: usize> CabacCost<N> {
+	pub fn new(states: &[u8; N]) -> Self {
 		Self { states: *states, cost: 0 }
 	}
 
@@ -214,8 +215,8 @@ impl CabacCost {
 	}
 }
 
-impl Bins for CabacCost {
-	fn states(&self) -> &[u8; NUM_CTX] {
+impl<const N: usize> Bins<N> for CabacCost<N> {
+	fn states(&self) -> &[u8; N] {
 		&self.states
 	}
 
@@ -236,7 +237,7 @@ impl Bins for CabacCost {
 }
 
 /// k-th order Exp-Golomb suffix in bypass bins (UEGk, 9.3.2.3).
-pub fn exp_golomb_bypass<B: Bins>(b: &mut B, mut v: u32, mut k: u32) {
+pub fn exp_golomb_bypass<const N: usize, B: Bins<N>>(b: &mut B, mut v: u32, mut k: u32) {
 	while v >= 1 << k {
 		b.bypass(true);
 		v -= 1 << k;

@@ -24,6 +24,12 @@ mod mp4_muxer_test;
 #[path = "container/mp4/layout_test.rs"]
 mod mp4_layout_test;
 
+#[path = "container/avi/demuxer_test.rs"]
+mod avi_demuxer_test;
+
+#[path = "container/flv/demuxer_test.rs"]
+mod flv_demuxer_test;
+
 #[path = "container/y4m/demuxer_test.rs"]
 mod y4m_demuxer_test;
 
@@ -62,3 +68,6 @@ mod hls_output_test;
 
 #[path = "container/mpegps/demuxer_test.rs"]
 mod mpegps_demuxer_test;
+
+#[path = "container/asf/demuxer_test.rs"]
+mod asf_demuxer_test;

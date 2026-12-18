@@ -130,6 +130,15 @@ pub enum NativeSurface {
 	/// Import with `vkGetAndroidHardwareBufferPropertiesANDROID` or
 	/// `eglGetNativeClientBufferANDROID`.
 	AHardwareBuffer { buffer: RawHandle },
+	/// Layer `layer` of a `VkImage` (`image`, a 64-bit handle) on `device`
+	/// (a `VkDevice`), from Vulkan Video. The format is `format` (a
+	/// `VkFormat`: `G8_B8R8_2PLANE_420_UNORM` or
+	/// `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`) and the image is in
+	/// `VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR`, owned by the queue families
+	/// `rmp-hwaccel` created it for (concurrent sharing). Sample it with a
+	/// `VkSamplerYcbcrConversion` on the same device, after the decode is
+	/// complete (the frame is handed out only then).
+	VkImage { image: u64, layer: u32, device: RawHandle, format: i32 },
 	/// A [`HwBackend::Mock`](crate::hw::HwBackend::Mock) surface: an index.
 	Mock { id: u32 },
 }

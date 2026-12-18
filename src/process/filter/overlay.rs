@@ -142,7 +142,7 @@ impl std::fmt::Debug for Overlay {
 }
 
 /// Compares two timestamps in any time bases.
-fn cmp_time(a: Time, b: Time) -> Ordering {
+pub(crate) fn cmp_time(a: Time, b: Time) -> Ordering {
 	let l = u128::from(a.ticks()) * u128::from(a.base().num) * u128::from(b.base().den);
 	let r = u128::from(b.ticks()) * u128::from(b.base().num) * u128::from(a.base().den);
 	l.cmp(&r)
@@ -481,6 +481,10 @@ impl VideoFilter for Overlay {
 		self.fixed = None;
 		self.converter = None;
 		Ok(input.clone())
+	}
+
+	fn inputs_needed(&self) -> Vec<usize> {
+		if self.source.is_none() { vec![1] } else { Vec::new() }
 	}
 
 	fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {

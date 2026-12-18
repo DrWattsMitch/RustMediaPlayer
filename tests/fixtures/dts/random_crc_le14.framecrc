@@ -1,0 +1,10 @@
+#software: Lavf60.16.100
+#tb 0: 1/32000
+#media_type 0: audio
+#codec_id 0: pcm_s32le
+#sample_rate 0: 32000
+#channel_layout_name 0: 3.1
+0,          0,          0,     2048,    32768, 0xf9fbec61
+0,       2048,       2048,     2048,    32768, 0xf47d4fe5
+0,       4096,       4096,     2048,    32768, 0x194742e2
+0,       6144,       6144,     2048,    32768, 0x36b2d771

@@ -27,7 +27,7 @@ use rmp::io::Input;
 use rmp::transcode::{Options, container_of, transcode};
 
 const USAGE: &str = "\
-usage: rmp [-y|-n] -i <input> [-i <overlay>] [options] <output>
+usage: rmp [-y|-n] -i <input> [-i <filter input>...] [options] <output>
        rmp -i <input> [--show]
        rmp -i \"<dir>/*.<ext>\" [-f <format>] [-j <jobs>] [options] <out-dir>/
        rmp -hwaccels
@@ -37,8 +37,8 @@ lists every packet). With one, it copies or transcodes into the container
 named by the output extension (or -f).
 
 Global options:
-  -i <input>            input file, URL or glob pattern (*, ? in the file name); a second
-                        -i is the overlay input of the overlay filter
+  -i <input>            input file, URL or glob pattern (*, ? in the file name); more
+                        -i's feed the video filters (overlay, [1:v], [2:v]... in graphs)
   -o <output>           output file or directory (or give it last)
   -y | -n               overwrite / never overwrite an existing output
   -j <jobs>             files converted at once in batch mode (default: CPU count)
@@ -58,9 +58,12 @@ Global options:
 
 Stream options:
   -an | -vn | -sn       drop audio / video / subtitles
-  -c:a <codec|copy>     audio codec: aac, opus, flac, pcm_s16le, pcm_s24le, pcm_f32le, ...
-  -c:v <codec|copy>     video codec: h264, rawvideo or copy
+  -c:a <codec|copy>     audio codec: aac, opus, mp3, vorbis, flac, pcm_s16le, pcm_s24le, ...
+  -c:v <codec|copy>     video codec: h264, hevc (also libx265), rawvideo or copy
   -c:s copy             copy subtitles (Matroska, WebM, HLS/WebVTT, SRT, ASS)
+  -extract_cc           decode the closed captions in the video (CEA-608/708 in H.264,
+                        HEVC or MPEG-2; MP4 c608 tracks) into SRT subtitle streams:
+                        rmp -extract_cc -i in.ts out.srt
   -c copy               copy every stream
   -ar <rate>            output sample rate (resampled)
   -ac <channels>        output channels (FFmpeg's default remix)
@@ -70,14 +73,18 @@ Stream options:
                         lipshitz (noise shaped, 44.1/48 kHz), none (FFmpeg's)
   -dither_scale <x>     dither noise level, 0-8 (default 1)
   -compression_level n  FLAC level 0-12 (default 5)
-  -b:a <rate>           AAC / Opus bit rate, e.g. 128k (default 64k per channel)
-  -b:v <rate>           H.264 average bit rate, e.g. 2M
-  -qp <0-51>            H.264 constant quantiser (default 23)
-  -g <frames>           H.264 keyframe interval (default 250)
+  -b:a <rate>           AAC / Opus bit rate, e.g. 128k (default 64k per channel);
+                        MP3 CBR rate (default 128k); Vorbis average rate
+  -q:a <0-10>           Vorbis quality (default 3)
+  -b:v <rate>           H.264 / HEVC average bit rate, e.g. 2M
+  -qp <0-51>            H.264 / HEVC constant quantiser (default 23 / 28)
+  -g <frames>           H.264 / HEVC keyframe interval (default 250)
   -profile:v <p>        H.264 profile: high (default: CABAC, B pictures, 8x8 transform,
                         trellis), main, or baseline (CAVLC, no B pictures)
   -bf <0-8>             H.264 most consecutive B pictures (default 3; 0 for baseline)
   -refs <1-16>          H.264 reference pictures (default 3; 1 for baseline)
+  -slices <0-32>        H.264 / HEVC slices per picture, coded in parallel (default 0:
+                        one per 128 picture rows, at most 8)
   -s <W>x<H>            output picture size
   -pix_fmt <name>       yuv420p, yuv422p, yuv444p, yuv420p10le, gray, rgb24, nv12, ...
   -sws_flags <filter>   point, bilinear, bicubic (default), lanczos
@@ -88,6 +95,15 @@ Stream options:
                           yadif[=mode:parity] deinterlace (send_frame, send_field; tff, bff)
                           fps=<rate>        constant frame rate (drop / repeat frames)
                           overlay=x:y       draw the second -i on top: overlay=W-w-10:H-h-10
+                          scale=w:h         scale=1280:-2 (keep aspect, even height); format=yuv420p
+                          hflip, vflip      mirror
+                          tonemap[=hable]   HDR (PQ/HLG BT.2020) to SDR BT.709: tonemap=hable:peak=10,
+                                            tonemap=mobius:t=hlg, tonemap=reinhard:format=yuv420p10le
+                          subtitles=<file>  burn in subtitles (srt, ass, vtt, sup, mkv:si=N);
+                                            force_style='FontSize=24', fontfile=<font.ttf>
+                        filter graphs (-filter_complex): labelled links and ';' between
+                        chains, split, hstack, vstack, [N:v] inputs, e.g.
+                          \"[0:v]split[a][b];[b]hflip[m];[a][m]hstack\"
   -af <chain>           audio filters (also -filter:a):
                           loudnorm[=I=-24:LRA=7:TP=-2]  EBU R128 loudness normalisation;
                           print_format=summary|json prints measurements for a second,
@@ -175,10 +191,10 @@ fn parse(args: &[String]) -> Result<Cli, String> {
 			"-i" => {
 				if cli.input.is_none() {
 					cli.input = Some(value()?);
-				} else if cli.extra_inputs.is_empty() {
+				} else if cli.extra_inputs.len() < 8 {
 					cli.extra_inputs.push(value()?);
 				} else {
-					return Err("at most two -i inputs (the second is the overlay input)".into());
+					return Err("at most nine -i inputs (the extra ones feed the video filters)".into());
 				}
 			}
 			"-o" => cli.output = Some(value()?),
@@ -222,10 +238,19 @@ fn parse(args: &[String]) -> Result<Cli, String> {
 	if cli.options.hwaccel != HwAccel::None {
 		cli.options.hw_devices = HwDevices::new(rmp_hwaccel::devices);
 	}
-	if !cli.extra_inputs.is_empty()
-		&& cli.options.video_filters.as_deref().is_none_or(|f| !f.contains("overlay"))
-	{
-		return Err("a second -i is only used by the overlay filter (-vf overlay=...)".into());
+	if !cli.extra_inputs.is_empty() {
+		// Extra inputs feed the filters: overlay's second input, or [N:v]
+		// in a filter graph. Every one must be used.
+		let needed = match cli.options.video_filters.as_deref() {
+			Some(f) => rmp::process::filter::VideoChain::parse(f)?.inputs_needed(),
+			None => Vec::new(),
+		};
+		if let Some(n) = (1..=cli.extra_inputs.len()).find(|n| !needed.contains(n)) {
+			return Err(format!(
+				"input {n} (-i {}) is not used: extra inputs feed the video filters (overlay, or [{n}:v] in -filter_complex)",
+				cli.extra_inputs[n - 1]
+			));
+		}
 	}
 	Ok(cli)
 }

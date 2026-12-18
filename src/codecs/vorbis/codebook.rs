@@ -76,7 +76,7 @@ fn lookup1_values(entries: usize, dimensions: usize) -> usize {
 /// Codewords for `lengths` (0 = unused entry), MSB-first as the tree
 /// reads them. `None` for an over- or under-specified tree, except the
 /// single-entry book whose only codeword is `0` (libvorbis accepts it).
-fn make_codewords(lengths: &[u8]) -> Option<Vec<u32>> {
+pub(super) fn make_codewords(lengths: &[u8]) -> Option<Vec<u32>> {
 	let mut marker = [0u32; 33];
 	let mut words = vec![0u32; lengths.len()];
 	let mut used = 0usize;

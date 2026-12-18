@@ -5,7 +5,7 @@
 //! [`PicState::advance`].
 
 use super::ctu::{PicState, chroma_qp_for};
-use super::picture::Plane;
+use super::picture::{Pixel, Plane, px};
 
 const TC_TABLE: [i32; 54] = [
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
@@ -69,7 +69,7 @@ impl PicState {
 						let plane = &mut self.planes[0];
 						let at = plane.idx(x as isize, y as isize);
 						let (xstr, ystr) = if dir == 0 { (1, s) } else { (s, 1) };
-						luma_edge(&mut plane.data, at, xstr, ystr, beta, tc, no_p, no_q, max);
+						px!(mut plane, d => luma_edge(&mut d[..], at, xstr, ystr, beta, tc, no_p, no_q, max));
 					}
 				}
 			}
@@ -102,7 +102,7 @@ impl PicState {
 						let plane = &mut self.planes[c];
 						let at = plane.idx((x >> hs) as isize, (y >> vs) as isize);
 						let (xstr, ystr) = if dir == 0 { (1, cs) } else { (cs, 1) };
-						chroma_edge(&mut plane.data, at, xstr, ystr, tc, no_p, no_q, max);
+						px!(mut plane, d => chroma_edge(&mut d[..], at, xstr, ystr, tc, no_p, no_q, max));
 					}
 				}
 			}
@@ -138,12 +138,14 @@ impl PicState {
 							let (no_p, no_q) = (p.map(|p| p.2), p.map(|p| p.3));
 							let plane = &mut self.planes[0];
 							let (at, s) = (plane.idx(x as isize, y as isize), plane.stride);
-							let d = &mut plane.data;
-							if dir == 0 {
-								super::simd256::deblock_luma_v(tok, d, s, at, beta, tc, no_p, no_q, max);
-							} else {
-								super::simd256::deblock_luma_h(tok, d, s, at, beta, tc, no_p, no_q, max);
-							}
+							px!(mut plane, d => {
+								let d = &mut d[..];
+								if dir == 0 {
+									super::simd256::deblock_luma_v(tok, d, s, at, beta, tc, no_p, no_q, max);
+								} else {
+									super::simd256::deblock_luma_h(tok, d, s, at, beta, tc, no_p, no_q, max);
+								}
+							})
 						}
 					}
 				} else {
@@ -153,11 +155,14 @@ impl PicState {
 						let (no_p, no_q) = (p.map(|p| p.2), p.map(|p| p.3));
 						let plane = &mut self.planes[0];
 						let (at, s) = (plane.idx(x as isize, y as isize), plane.stride);
-						if dir == 0 {
-							super::simd::deblock_luma_v(&mut plane.data, s, at, beta, tc, no_p, no_q, max);
-						} else {
-							super::simd::deblock_luma_h(&mut plane.data, s, at, beta, tc, no_p, no_q, max);
-						}
+						px!(mut plane, d => {
+							let d = &mut d[..];
+							if dir == 0 {
+								super::simd::deblock_luma_v(d, s, at, beta, tc, no_p, no_q, max);
+							} else {
+								super::simd::deblock_luma_h(d, s, at, beta, tc, no_p, no_q, max);
+							}
+						})
 					}
 				}
 				x += if cols16 { 16 } else { 8 };
@@ -192,6 +197,14 @@ impl PicState {
 	/// `sao_src` (rows are copied in as they are first needed, before SAO
 	/// of the band above has changed them).
 	pub fn sao_row(&mut self, r: usize) {
+		if self.planes[0].is8() {
+			self.sao_row_px::<u8>(r);
+		} else {
+			self.sao_row_px::<u16>(r);
+		}
+	}
+
+	fn sao_row_px<P: Pixel>(&mut self, r: usize) {
 		let log2 = self.sps.log2_ctb_size as usize;
 		let (cw, ch) = (self.sps.ctb_width as usize, self.sps.ctb_height as usize);
 		let band = &self.sao[r * cw..(r + 1) * cw];
@@ -217,22 +230,24 @@ impl PicState {
 			let (y0, y1) = (r * ctb, ((r + 1) * ctb).min(ph));
 			let plane = &self.planes[c];
 			let stride = plane.stride;
+			let pd = plane.px::<P>();
 			let mut src =
-				BandSrc { data: std::mem::take(&mut self.sao_band[c]), stride, pad: plane.pad, y0 };
-			src.data.resize((ctb + 2) * stride, 0);
+				BandSrc { data: std::mem::take(P::vec(&mut self.sao_band[c])), stride, pad: plane.pad, y0 };
+			src.data.resize((ctb + 2) * stride, P::default());
 			if y0 > 0 {
 				let row = &mut src.data[..stride];
 				if self.sao_last_row[c] == Some(y0 - 1) {
-					row.copy_from_slice(&self.sao_last[c]);
+					row.copy_from_slice(P::vec(&mut self.sao_last[c]));
 				} else {
-					row.copy_from_slice(&plane.data[plane.rows_range(y0 as isize - 1, y0 as isize)]);
+					row.copy_from_slice(&pd[plane.rows_range(y0 as isize - 1, y0 as isize)]);
 				}
 			}
 			let to = (y1 + 1).min(ph);
 			src.data[stride..(to - y0 + 1) * stride]
-				.copy_from_slice(&plane.data[plane.rows_range(y0 as isize, to as isize)]);
-			self.sao_last[c].clear();
-			self.sao_last[c].extend_from_slice(&src.data[(y1 - y0) * stride..(y1 - y0 + 1) * stride]);
+				.copy_from_slice(&pd[plane.rows_range(y0 as isize, to as isize)]);
+			let last = P::vec(&mut self.sao_last[c]);
+			last.clear();
+			last.extend_from_slice(&src.data[(y1 - y0) * stride..(y1 - y0 + 1) * stride]);
 			self.sao_last_row[c] = Some(y1 - 1);
 			// Destination indexed like `src`.
 			let boff = (y0 + plane.pad - 1) * stride;
@@ -263,7 +278,7 @@ impl PicState {
 						let row = dst.idx(x0 as isize, y as isize);
 						if fast > 0 {
 							super::simd::sao_band(
-								&mut dst.data[row..],
+								&mut dst.px_mut::<P>()[row..],
 								fast,
 								shift,
 								sao.band_position[c],
@@ -271,9 +286,9 @@ impl PicState {
 								max,
 							);
 						}
-						for v in &mut dst.data[row + fast..row + n] {
-							let o = table[(*v >> shift) as usize];
-							*v = (i32::from(*v) + o).clamp(0, max) as u16;
+						for v in &mut dst.px_mut::<P>()[row + fast..row + n] {
+							let o = table[(v.get() >> shift) as usize];
+							*v = P::px((v.get() + o).clamp(0, max));
 						}
 					}
 				} else {
@@ -296,7 +311,7 @@ impl PicState {
 					let s = src.stride as isize;
 					let d0 = vp[0] * s + hp[0];
 					let d1 = vp[1] * s + hp[1];
-					let dst = &mut self.planes[c].data[boff..];
+					let dst = &mut self.planes[c].px_mut::<P>()[boff..];
 					// Offsets by raw edgeIdx 2 + sign + sign (0..=4).
 					let offs = [off[1], off[2], 0, off[3], off[4]];
 					let usable = |x: usize, y: usize| -> bool {
@@ -345,7 +360,7 @@ impl PicState {
 				}
 				if any_nf {
 					// Restore PCM / bypass samples.
-					let dst = &mut self.planes[c].data[boff..];
+					let dst = &mut self.planes[c].px_mut::<P>()[boff..];
 					for y in y0..y1 {
 						for x in x0..x1 {
 							let (lx, ly) = (x << hs, y << vs);
@@ -357,21 +372,21 @@ impl PicState {
 					}
 				}
 			}
-			self.sao_band[c] = src.data;
+			*P::vec(&mut self.sao_band[c]) = src.data;
 		}
 	}
 }
 
 /// The deblocked rows `y0 - 1 ..= y0 + ctb` of a plane around the band
 /// SAO is applied to, with the plane's stride and padding.
-struct BandSrc {
-	data: Vec<u16>,
+struct BandSrc<P> {
+	data: Vec<P>,
 	stride: usize,
 	pad: usize,
 	y0: usize,
 }
 
-impl BandSrc {
+impl<P> BandSrc<P> {
 	#[inline]
 	fn idx(&self, x: isize, y: isize) -> usize {
 		((y + 1 - self.y0 as isize) as usize) * self.stride + (x + self.pad as isize) as usize
@@ -383,9 +398,9 @@ impl BandSrc {
 /// edge index `2 + sign(cur - a) + sign(cur - b)`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn sao_edge_run(
-	src: &[u16],
-	dst: &mut [u16],
+fn sao_edge_run<P: Pixel>(
+	src: &[P],
+	dst: &mut [P],
 	at: usize,
 	n: usize,
 	d0: isize,
@@ -399,11 +414,11 @@ fn sao_edge_run(
 		super::simd::sao_edge(src, dst, at, done, d0, d1, offs, max);
 	}
 	for i in at + done..at + n {
-		let cur = i32::from(src[i]);
-		let a = i32::from(src[i.wrapping_add_signed(d0)]);
-		let b = i32::from(src[i.wrapping_add_signed(d1)]);
+		let cur = src[i].get();
+		let a = src[i.wrapping_add_signed(d0)].get();
+		let b = src[i.wrapping_add_signed(d1)].get();
 		let e = (2 + (cur - a).signum() + (cur - b).signum()) as usize;
-		dst[i] = (cur + i32::from(offs[e])).clamp(0, max) as u16;
+		dst[i] = P::px((cur + i32::from(offs[e])).clamp(0, max));
 	}
 }
 
@@ -437,8 +452,8 @@ impl PicState {
 /// caller's 2x4 split; here 4 lines).
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn luma_edge(
-	px: &mut [u16],
+fn luma_edge<P: Pixel>(
+	px: &mut [P],
 	at: usize,
 	xs: usize,
 	ys: usize,
@@ -448,8 +463,8 @@ fn luma_edge(
 	no_q: bool,
 	max: i32,
 ) -> u8 {
-	let g = |px: &[u16], line: usize, k: isize| -> i32 {
-		i32::from(px[(at + line * ys).wrapping_add_signed(k * xs as isize)])
+	let g = |px: &[P], line: usize, k: isize| -> i32 {
+		Pixel::get(px[(at + line * ys).wrapping_add_signed(k * xs as isize)])
 	};
 	let dp0 = (g(px, 0, -3) - 2 * g(px, 0, -2) + g(px, 0, -1)).abs();
 	let dq0 = (g(px, 0, 2) - 2 * g(px, 0, 1) + g(px, 0, 0)).abs();
@@ -463,7 +478,7 @@ fn luma_edge(
 	let b3 = beta >> 3;
 	let b2 = beta >> 2;
 	let tc25 = (tc * 5 + 1) >> 1;
-	let strong_line = |px: &[u16], l: usize, d: i32| {
+	let strong_line = |px: &[P], l: usize, d: i32| {
 		(g(px, l, -4) - g(px, l, -1)).abs() + (g(px, l, 3) - g(px, l, 0)).abs() < b3
 			&& (g(px, l, -1) - g(px, l, 0)).abs() < tc25
 			&& (d << 1) < b2
@@ -472,22 +487,22 @@ fn luma_edge(
 		let tc2 = tc << 1;
 		for l in 0..4 {
 			let base = at + l * ys;
-			let p = |k: usize| i32::from(px[base - (k + 1) * xs]);
-			let q = |k: usize| i32::from(px[base + k * xs]);
+			let p = |k: usize| Pixel::get(px[base - (k + 1) * xs]);
+			let q = |k: usize| Pixel::get(px[base + k * xs]);
 			let (p0, p1, p2, p3) = (p(0), p(1), p(2), p(3));
 			let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
 			if !no_p {
 				px[base - xs] =
-					((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).clamp(p0 - tc2, p0 + tc2) as u16;
-				px[base - 2 * xs] = ((p2 + p1 + p0 + q0 + 2) >> 2).clamp(p1 - tc2, p1 + tc2) as u16;
+					P::px(((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).clamp(p0 - tc2, p0 + tc2));
+				px[base - 2 * xs] = P::px(((p2 + p1 + p0 + q0 + 2) >> 2).clamp(p1 - tc2, p1 + tc2));
 				px[base - 3 * xs] =
-					((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).clamp(p2 - tc2, p2 + tc2) as u16;
+					P::px(((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).clamp(p2 - tc2, p2 + tc2));
 			}
 			if !no_q {
-				px[base] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).clamp(q0 - tc2, q0 + tc2) as u16;
-				px[base + xs] = ((p0 + q0 + q1 + q2 + 2) >> 2).clamp(q1 - tc2, q1 + tc2) as u16;
+				px[base] = P::px(((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).clamp(q0 - tc2, q0 + tc2));
+				px[base + xs] = P::px(((p0 + q0 + q1 + q2 + 2) >> 2).clamp(q1 - tc2, q1 + tc2));
 				px[base + 2 * xs] =
-					((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3).clamp(q2 - tc2, q2 + tc2) as u16;
+					P::px(((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3).clamp(q2 - tc2, q2 + tc2));
 			}
 		}
 		2
@@ -498,8 +513,8 @@ fn luma_edge(
 		let tc_2 = tc >> 1;
 		for l in 0..4 {
 			let base = at + l * ys;
-			let p = |k: usize| i32::from(px[base - (k + 1) * xs]);
-			let q = |k: usize| i32::from(px[base + k * xs]);
+			let p = |k: usize| Pixel::get(px[base - (k + 1) * xs]);
+			let q = |k: usize| Pixel::get(px[base + k * xs]);
 			let (p0, p1, p2) = (p(0), p(1), p(2));
 			let (q0, q1, q2) = (q(0), q(1), q(2));
 			let mut delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
@@ -508,17 +523,17 @@ fn luma_edge(
 			}
 			delta = delta.clamp(-tc, tc);
 			if !no_p {
-				px[base - xs] = (p0 + delta).clamp(0, max) as u16;
+				px[base - xs] = P::px((p0 + delta).clamp(0, max));
 				if nd_p {
 					let dp = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).clamp(-tc_2, tc_2);
-					px[base - 2 * xs] = (p1 + dp).clamp(0, max) as u16;
+					px[base - 2 * xs] = P::px((p1 + dp).clamp(0, max));
 				}
 			}
 			if !no_q {
-				px[base] = (q0 - delta).clamp(0, max) as u16;
+				px[base] = P::px((q0 - delta).clamp(0, max));
 				if nd_q {
 					let dq = ((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1).clamp(-tc_2, tc_2);
-					px[base + xs] = (q1 + dq).clamp(0, max) as u16;
+					px[base + xs] = P::px((q1 + dq).clamp(0, max));
 				}
 			}
 		}
@@ -530,8 +545,8 @@ fn luma_edge(
 /// strong filter, 1 for the weak one, 0 for none.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn luma_edge_probe(
-	px: &mut [u16],
+pub(crate) fn luma_edge_probe<P: Pixel>(
+	px: &mut [P],
 	at: usize,
 	xs: usize,
 	ys: usize,
@@ -546,8 +561,8 @@ pub(crate) fn luma_edge_probe(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn chroma_edge(
-	px: &mut [u16],
+fn chroma_edge<P: Pixel>(
+	px: &mut [P],
 	at: usize,
 	xs: usize,
 	ys: usize,
@@ -558,16 +573,16 @@ fn chroma_edge(
 ) {
 	for l in 0..4 {
 		let base = at + l * ys;
-		let p0 = i32::from(px[base - xs]);
-		let p1 = i32::from(px[base - 2 * xs]);
-		let q0 = i32::from(px[base]);
-		let q1 = i32::from(px[base + xs]);
+		let p0 = Pixel::get(px[base - xs]);
+		let p1 = Pixel::get(px[base - 2 * xs]);
+		let q0 = Pixel::get(px[base]);
+		let q1 = Pixel::get(px[base + xs]);
 		let delta = ((((q0 - p0) * 4) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
 		if !no_p {
-			px[base - xs] = (p0 + delta).clamp(0, max) as u16;
+			px[base - xs] = P::px((p0 + delta).clamp(0, max));
 		}
 		if !no_q {
-			px[base] = (q0 - delta).clamp(0, max) as u16;
+			px[base] = P::px((q0 - delta).clamp(0, max));
 		}
 	}
 }
@@ -641,7 +656,7 @@ impl PicState {
 					let y0 = if prev == 0 { -(src.pad as isize) } else { ((prev << log2) >> sh) as isize };
 					let y1 = ((final_now << log2) >> sh).min(src.height) as isize;
 					let r = src.rows_range(y0, y1);
-					dst.data[r.clone()].copy_from_slice(&src.data[r]);
+					dst.copy_from(src, r);
 				}
 			}
 			if m1 > m0 {

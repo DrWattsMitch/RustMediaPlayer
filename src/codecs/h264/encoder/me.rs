@@ -101,44 +101,99 @@ fn clip8(v: i32) -> u8 {
 	v.clamp(0, 255) as u8
 }
 
+/// Horizontal 6-tap of one row: unrounded `b1` and rounded `b`, with the
+/// row's ends replicated outwards.
+fn horizontal_row(src: &[u8], b1: &mut [i32], b: &mut [u8]) {
+	let w = src.len();
+	let at = |x: isize| i32::from(src[x.clamp(0, w as isize - 1) as usize]);
+	let mut put = |x: usize, v: i32| {
+		b1[x] = v;
+		b[x] = clip8((v + 16) >> 5);
+	};
+	let edge = |x: usize| {
+		let x = x as isize;
+		tap6(at(x - 2), at(x - 1), at(x), at(x + 1), at(x + 2), at(x + 3))
+	};
+	if w < 6 {
+		for x in 0..w {
+			put(x, edge(x));
+		}
+		return;
+	}
+	for x in 0..2 {
+		put(x, edge(x));
+	}
+	for (k, t) in src.windows(6).enumerate() {
+		let v = tap6(
+			i32::from(t[0]),
+			i32::from(t[1]),
+			i32::from(t[2]),
+			i32::from(t[3]),
+			i32::from(t[4]),
+			i32::from(t[5]),
+		);
+		put(k + 2, v);
+	}
+	for x in w - 3..w {
+		put(x, edge(x));
+	}
+}
+
+pub use crate::codecs::threading::bands;
+
 impl HalfPel {
+	#[cfg(test)]
 	pub fn new(p: &Padded) -> Self {
+		Self::with_workers(p, 1)
+	}
+
+	/// [`Self::new`] on up to `workers` threads, in bands of rows (the
+	/// result is the same for any count).
+	pub fn with_workers(p: &Padded, workers: usize) -> Self {
 		let (stride, rows) = (p.stride, p.data.len() / p.stride);
-		let at = |x: isize, y: isize| -> i32 {
-			let x = x.clamp(0, stride as isize - 1) as usize;
-			let y = y.clamp(0, rows as isize - 1) as usize;
-			i32::from(p.data[y * stride + x])
-		};
 		let n = p.data.len();
 		let (mut b, mut h, mut j) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
 		// Unrounded horizontal intermediates b1, needed for j.
 		let mut b1 = vec![0i32; n];
-		for y in 0..rows as isize {
-			for x in 0..stride as isize {
-				let v =
-					tap6(at(x - 2, y), at(x - 1, y), at(x, y), at(x + 1, y), at(x + 2, y), at(x + 3, y));
-				let k = y as usize * stride + x as usize;
-				b1[k] = v;
-				b[k] = clip8((v + 16) >> 5);
-				let v =
-					tap6(at(x, y - 2), at(x, y - 1), at(x, y), at(x, y + 1), at(x, y + 2), at(x, y + 3));
-				h[k] = clip8((v + 16) >> 5);
+		let band = rows.div_ceil(workers.max(1)).max(1);
+		// Pass 1: b, h and b1, each row on its own.
+		bands(
+			workers,
+			b1.chunks_mut(band * stride).zip(b.chunks_mut(band * stride)).zip(h.chunks_mut(band * stride)),
+			|i, ((b1, b), h)| {
+				for (k, ((b1, b), h)) in
+					b1.chunks_mut(stride).zip(b.chunks_mut(stride)).zip(h.chunks_mut(stride)).enumerate()
+				{
+					let y = i * band + k;
+					horizontal_row(&p.data[y * stride..(y + 1) * stride], b1, b);
+					let row = |dy: isize| {
+						let yy = (y as isize + dy).clamp(0, rows as isize - 1) as usize;
+						&p.data[yy * stride..(yy + 1) * stride]
+					};
+					let src = [row(-2), row(-1), row(0), row(1), row(2), row(3)];
+					for (x, out) in h.iter_mut().enumerate() {
+						let t = |r: usize| i32::from(src[r][x]);
+						*out = clip8((tap6(t(0), t(1), t(2), t(3), t(4), t(5)) + 16) >> 5);
+					}
+				}
+			},
+		);
+		// Pass 2: j, vertical over b1.
+		let b1 = &b1;
+		bands(workers, j.chunks_mut(band * stride), |i, j| {
+			for (k, out) in j.chunks_mut(stride).enumerate() {
+				let y = i * band + k;
+				let row = |dy: isize| {
+					let yy = (y as isize + dy).clamp(0, rows as isize - 1) as usize;
+					&b1[yy * stride..(yy + 1) * stride]
+				};
+				let src = [row(-2), row(-1), row(0), row(1), row(2), row(3)];
+				for (x, o) in out.iter_mut().enumerate() {
+					let t = |r: usize| src[r][x];
+					*o = clip8((tap6(t(0), t(1), t(2), t(3), t(4), t(5)) + 512) >> 10);
+				}
 			}
-		}
-		let b1_at = |x: usize, y: isize| b1[y.clamp(0, rows as isize - 1) as usize * stride + x];
-		for y in 0..rows as isize {
-			for x in 0..stride {
-				let v = tap6(
-					b1_at(x, y - 2),
-					b1_at(x, y - 1),
-					b1_at(x, y),
-					b1_at(x, y + 1),
-					b1_at(x, y + 2),
-					b1_at(x, y + 3),
-				);
-				j[y as usize * stride + x] = clip8((v + 512) >> 10);
-			}
-		}
+		});
 		Self { b, h, j }
 	}
 
@@ -273,6 +328,10 @@ mod tests {
 		}
 		let pad = Padded::new(&p);
 		let hp = HalfPel::new(&pad);
+		for workers in [2, 3, 7] {
+			let par = HalfPel::with_workers(&pad, workers);
+			assert!(par.b == hp.b && par.h == hp.h && par.j == hp.j, "{workers} workers");
+		}
 		for (x, y) in [(0, 0), (5, 3), (-10, -8), (30, 18), (38, 22), (-40, 30)] {
 			for fy in 0..4 {
 				for fx in 0..4 {

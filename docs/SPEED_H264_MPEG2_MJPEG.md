@@ -124,3 +124,75 @@ hand-written assembly or avoids by design:
 - H.264 CABAC residual decoding is 15–43% of the time depending on bitrate,
   at about 50 instructions per bin. The engine is already FFmpeg's branchless
   form; FFmpeg's remaining edge here is x86 assembly for the significance map.
+
+## Round 3 (Dec 18): 8-bit HEVC planes, conformance job, PGO
+
+Release build, 4-core x86-64 cloud VM (AVX2), one thread, decode to null,
+best of 7 interleaved runs against FFmpeg 6.1.1 (about ±5% between passes).
+Clips are 1080p30, 6 s, synthetic content with grain.
+
+| Clip (1 thread)       | Before | After | After + PGO |
+|-----------------------|-------:|------:|------------:|
+| HEVC 8-bit, 4 Mb/s    | 1.62×  | 1.35× | 1.23×       |
+| HEVC 8-bit, 20 Mb/s   | 1.41×  | 1.25× | 1.20×       |
+| HEVC 10-bit, 32 Mb/s  | 1.25×  | 1.20× | 1.20×       |
+| H.264 High, 6 Mb/s    | 2.33×  | 2.18× | 1.99×       |
+| H.264 High, 30 Mb/s   | 1.55×  | 1.56× | 1.49×       |
+
+(× FFmpeg's time; lower is better. The PGO column is a separate pass, so
+compare it with the "After" column of the same pass: 4-8% on the 8-bit
+clips, none on 10-bit.) Output is bit-exact with FFmpeg on all five clips at
+1 and 3 threads, on the AVX2 and 128-bit paths, and the whole test suite
+passes.
+
+**HEVC: 8-bit pictures in `u8` planes.** `Plane::data` is now a `Samples`
+enum (`U8` for 8-bit streams, `U16` otherwise). Kernels are generic over a
+`Pixel` trait (`u8`/`u16`) and monomorphised for both; the `px!` macro picks
+the instance from a plane once per block, so there is no per-sample
+branching. SIMD kernels load bytes widened to 16-bit lanes (`vpmovzxbw`) and
+store with a saturating pack, so the arithmetic is unchanged; `multiversion!`
+and `avx2_kernel!` accept one generic parameter for this. Every picture pass
+(prediction, residual add, deblocking, SAO, row hand-off between WPP
+threads, output crop) moves half the bytes it did. Plane pools, live
+publishing buffers and WPP workspaces are only reused for pictures of the
+same sample size. New test: `u8_planes_match_u16_planes`.
+
+**HEVC: grey fill of recycled planes by CTB row.** A recycled picture used
+to be filled mid-grey one CTB at a time (64 short `memset`s per CTB, 8% of
+the time at 4 Mb/s). When a CTB row starts and nothing in it is decoded yet
+(raster order, the usual case), the whole band is filled at once; other
+orders keep the per-CTB fill. Damaged pictures look exactly as before.
+
+**H.264: direct prediction reads colocated motion in place.** `colocated`
+copied the colocated macroblock's motion (176 bytes, via `memcpy`) up to
+three times per B macroblock; it now reads the fields it needs inside the
+picture's read guard (`with_col_motion`). About 3% at 6 Mb/s.
+
+**Tried and dropped (H.264 CABAC).** The residual loop is 15-17% of the time
+at 6 Mb/s, and most of that is the latency of the decision chain itself
+(state load, LPS lookup, renormalisation), which is already FFmpeg's
+branchless form. Masking the context index instead of bounds-checking it
+made no measurable difference. FFmpeg's remaining edge there is
+hand-written assembly for the significance map.
+
+**Conformance regression job.** `tools/conformance.sh fetch|run|all
+[h264 hevc vp9 mpeg2]` downloads the JVT (H.264) and JCT-VC (HEVC) suites and
+the MPEG-2 samples from FFmpeg's FATE mirror (rsync) and the libvpx VP9 test
+vectors from webmproject.org, decodes each stream with RMP at 1 and 3
+threads and with FFmpeg, and compares the YUV. Raw Annex B streams go
+through the new `annexb_yuv` example. Mismatches listed in
+`tools/conformance-known.txt` don't fail the run (FFmpeg itself mis-decodes
+a few streams, e.g. tiles combined with WPP); seed the list after the first
+full run with `tools/conformance.sh all --update-known`.
+`.github/workflows/conformance.yml` runs it weekly, on demand, and on pushes
+that touch the video decoders. Only the libvpx host was reachable from the
+build VM, so the H.264/HEVC/MPEG-2 suites have not been run yet; the script
+was checked on VP9 vectors and on the repository's Annex B fixtures.
+
+**What's left.**
+- The output copy (`crop_samples`, about 6% at 4 Mb/s HEVC) goes away only
+  with strided output frames (FFmpeg hands out its padded buffers).
+- H.264 deblocking (~12%) and the per-macroblock `MbInfo` copies in
+  `skip_mb`/`macroblock`.
+- HEVC deblocking parameter derivation (`luma_segment`, `bs_between`,
+  about 8%) could skip runs of zero boundary strengths four at a time.

@@ -103,6 +103,7 @@ pub enum SliceOut {
 }
 
 /// Coding tools and parameters of one picture.
+#[derive(Clone)]
 pub struct PicParams<'a> {
 	pub kind: SliceKind,
 	pub l0: Vec<&'a Reference>,
@@ -129,6 +130,8 @@ pub struct PicEncoder<'a> {
 	skip_run: u32,
 	mbx: usize,
 	mby: usize,
+	/// Slice number (1-based) stored in each coded macroblock.
+	pub slice_num: u32,
 	/// Statistics for the caller.
 	pub stats: MbStats,
 }
@@ -146,6 +149,19 @@ pub struct MbStats {
 	/// Macroblocks with a bi-predicted or list-1 partition.
 	pub list1: u32,
 	pub direct: u32,
+}
+
+impl MbStats {
+	/// Adds another slice's counts.
+	pub fn add(&mut self, o: &Self) {
+		self.intra += o.intra;
+		self.intra8x8 += o.intra8x8;
+		self.skipped += o.skipped;
+		self.inter8x8 += o.inter8x8;
+		self.multi_ref += o.multi_ref;
+		self.list1 += o.list1;
+		self.direct += o.direct;
+	}
 }
 
 impl<'a> PicEncoder<'a> {
@@ -172,6 +188,7 @@ impl<'a> PicEncoder<'a> {
 			skip_run: 0,
 			mbx: 0,
 			mby: 0,
+			slice_num: 1,
 			stats: MbStats::default(),
 		}
 	}
@@ -180,10 +197,17 @@ impl<'a> PicEncoder<'a> {
 		matches!(self.out, SliceOut::Cabac(_))
 	}
 
-	/// Codes every macroblock of the picture (one slice) into `self.out`.
-	pub fn encode_slice(&mut self) {
-		let total = self.f.mb_w * self.f.mb_h;
-		for mby in 0..self.f.mb_h {
+	/// Codes the macroblock rows `rows` (one slice) into `self.out`.
+	///
+	/// Macroblocks outside `rows` must not be coded in `self.f` yet (their
+	/// `slice` is 0): neighbour availability treats them as another slice,
+	/// as 6.4.8 requires, so slices of one picture can be coded on
+	/// separate threads, each into its own [`Frame`], and give the same
+	/// bits in any order.
+	pub fn encode_rows(&mut self, rows: std::ops::Range<usize>) {
+		let rows = rows.start.min(self.f.mb_h)..rows.end.min(self.f.mb_h);
+		let end = rows.end * self.f.mb_w;
+		for mby in rows {
 			for mbx in 0..self.f.mb_w {
 				self.mbx = mbx;
 				self.mby = mby;
@@ -192,7 +216,7 @@ impl<'a> PicEncoder<'a> {
 					SliceKind::P => self.decide_p(),
 					SliceKind::B => self.decide_b(),
 				};
-				let last = mby * self.f.mb_w + mbx + 1 == total;
+				let last = mby * self.f.mb_w + mbx + 1 == end;
 				self.commit(best, last);
 			}
 		}
@@ -253,7 +277,7 @@ impl<'a> PicEncoder<'a> {
 			}
 		}
 		self.out = out;
-		self.f.mbs[addr] = c.info;
+		self.f.mbs[addr] = MbInfo { slice: self.slice_num, ..c.info };
 	}
 
 	/// Bits of a candidate's syntax with the active entropy coder.

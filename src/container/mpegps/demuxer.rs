@@ -48,10 +48,10 @@ const MAX_BUFFER: usize = 8 << 20;
 
 /// Which elementary stream a PES belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Key {
-	stream_id: u8,
+pub(crate) struct Key {
+	pub(crate) stream_id: u8,
 	/// First payload byte of private stream 1 (0 otherwise).
-	sub: u8,
+	pub(crate) sub: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,15 +60,17 @@ enum Kind {
 	MpegAudio,
 	Ac3,
 	Lpcm,
+	/// DVD subpictures (private stream 1, sub-ids 0x20 to 0x3F).
+	DvdSub,
 }
 
 /// What one PES carries, after its header.
-struct PesInfo {
-	key: Key,
-	pts: Option<u64>,
-	dts: Option<u64>,
+pub(crate) struct PesInfo {
+	pub(crate) key: Key,
+	pub(crate) pts: Option<u64>,
+	pub(crate) dts: Option<u64>,
 	/// Payload range in the PES packet.
-	payload: std::ops::Range<usize>,
+	pub(crate) payload: std::ops::Range<usize>,
 }
 
 struct Es {
@@ -266,6 +268,7 @@ impl PsDemuxer {
 			0xBD => match info.key.sub {
 				0x80..=0x87 => Kind::Ac3,
 				0xA0..=0xA7 => Kind::Lpcm,
+				0x20..=0x3F => Kind::DvdSub,
 				_ => return,
 			},
 			_ => return,
@@ -323,6 +326,21 @@ impl PsDemuxer {
 				}
 			}
 			Kind::Lpcm => self.lpcm(i, payload, pts),
+			Kind::DvdSub => {
+				// The sub-stream byte, then a piece of an SPU (the decoder
+				// joins SPUs split over several PES packets).
+				let Some(data) = payload.get(1..).filter(|d| !d.is_empty()) else { return };
+				if e.ready.is_none() {
+					let mut s = Stream::subtitle(StreamId(0), CodecId::new("dvd_subtitle"));
+					s.time_base = TIME_BASE;
+					e.ready = Some(s);
+				}
+				let mut packet = Packet::new(StreamId(0), data.to_vec());
+				packet.pts = pts.map(|t| Time::new(t, TIME_BASE));
+				packet.dts = packet.pts;
+				packet.keyframe = true;
+				self.out.push_back((i, packet));
+			}
 		}
 	}
 
@@ -503,7 +521,7 @@ struct ScanHit {
 }
 
 /// Parses a PES header, MPEG-2 or MPEG-1 style.
-fn parse_pes(pes: &[u8]) -> Option<PesInfo> {
+pub(crate) fn parse_pes(pes: &[u8]) -> Option<PesInfo> {
 	let stream_id = *pes.get(3)?;
 	if matches!(stream_id, 0xBC | 0xBE | 0xBF) {
 		return None;
@@ -546,7 +564,11 @@ fn parse_pes(pes: &[u8]) -> Option<PesInfo> {
 	if at > pes.len() {
 		return None;
 	}
-	if stream_id == 0xBD && !(0x80..=0x87).contains(&sub) && !(0xA0..=0xA7).contains(&sub) {
+	if stream_id == 0xBD
+		&& !(0x80..=0x87).contains(&sub)
+		&& !(0xA0..=0xA7).contains(&sub)
+		&& !(0x20..=0x3F).contains(&sub)
+	{
 		at = pes.len();
 	}
 	Some(PesInfo { key: Key { stream_id, sub }, pts, dts, payload: at..pes.len() })

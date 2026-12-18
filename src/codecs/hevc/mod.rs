@@ -8,6 +8,7 @@
 //!   deblocking boundary strengths; `mvs` — merge / AMVP / temporal MVs.
 //! * `intra`, `mc`, `transform` — prediction and inverse transforms.
 //! * `filter` — deblocking and SAO, CTB row by CTB row.
+//! * [`encoder`] — the HEVC encoder (Main profile).
 //! * [`decoder`] — POC, reference picture sets, lists, DPB and output,
 //!   and the picture jobs that frame threads run.
 //! * `picture` — planes, motion, and `RefPic`, through which pictures still
@@ -33,6 +34,7 @@
 mod cabac;
 mod ctu;
 pub mod decoder;
+pub mod encoder;
 mod filter;
 mod intra;
 mod mc;
@@ -47,6 +49,7 @@ mod transform;
 mod wpp;
 
 pub use decoder::{HevcDecoderState, OutputPicture};
+pub use encoder::{HevcEncoder, HevcEncoderState};
 
 use crate::codecs::resilience::{ErrorPolicy, default_error_policy};
 use crate::codecs::threading;

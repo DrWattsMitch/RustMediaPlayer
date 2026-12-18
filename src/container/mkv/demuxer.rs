@@ -476,6 +476,15 @@ impl MkvDemuxer {
 		let mut pts = Some(timestamp);
 		for size in sizes {
 			let Ok(frame) = c.read_bytes(size) else { return };
+			let inflated;
+			let frame = if track.zlib {
+				// A frame that doesn't inflate is dropped, as in FFmpeg.
+				let Some(data) = super::tracks::inflate(frame) else { continue };
+				inflated = data;
+				&inflated[..]
+			} else {
+				frame
+			};
 			let mut payload = Vec::with_capacity(track.strip_prefix.len() + frame.len());
 			payload.extend_from_slice(&track.strip_prefix);
 			payload.extend_from_slice(frame);

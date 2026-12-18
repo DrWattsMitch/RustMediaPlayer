@@ -2,7 +2,7 @@
 //! `hevc/pred_template.c`): reference sample substitution and smoothing,
 //! then planar, DC or one of 33 angular modes.
 
-use super::picture::Plane;
+use super::picture::{Pixel, Plane, px};
 
 pub const MODE_PLANAR: u32 = 0;
 pub const MODE_DC: u32 = 1;
@@ -58,22 +58,23 @@ pub fn build_refs(
 	}
 	let row = plane.idx(xi - 1, yi - 1);
 	let s = plane.stride;
-	let d = &plane.data;
-	if corner_ok {
-		r.left[0] = d[row];
-	}
-	for u in 0..units_side {
-		if left_ok[u] {
-			for k in u * unit..((u + 1) * unit).min(n2) {
-				r.left[1 + k] = d[row + (k + 1) * s];
+	px!(plane, d => {
+		if corner_ok {
+			r.left[0] = Pixel::get(d[row]) as u16;
+		}
+		for u in 0..units_side {
+			if left_ok[u] {
+				for k in u * unit..((u + 1) * unit).min(n2) {
+					r.left[1 + k] = Pixel::get(d[row + (k + 1) * s]) as u16;
+				}
+			}
+			if top_ok[u] {
+				for k in u * unit..((u + 1) * unit).min(n2) {
+					r.top[1 + k] = Pixel::get(d[row + 1 + k]) as u16;
+				}
 			}
 		}
-		if top_ok[u] {
-			for k in u * unit..((u + 1) * unit).min(n2) {
-				r.top[1 + k] = d[row + 1 + k];
-			}
-		}
-	}
+	});
 	// Substitution (8.4.4.2.2) along the scan bottom-left -> corner -> top-right.
 	let ok_left = |k: usize| left_ok[k / unit];
 	let ok_top = |k: usize| top_ok[k / unit];
@@ -183,7 +184,7 @@ pub fn predict(
 	}
 	let s = plane.stride;
 	if mode == MODE_PLANAR {
-		super::simd::intra_planar(&r.top, &r.left, n, &mut plane.data, at, s);
+		px!(mut plane, d => super::simd::intra_planar(&r.top, &r.left, n, &mut d[..], at, s));
 		return;
 	}
 	let angle = INTRA_PRED_ANGLE[mode as usize];
@@ -207,17 +208,19 @@ pub fn predict(
 			}
 		}
 	}
-	super::simd::intra_angular(&ref_buf, base, n, angle, !vertical, &mut plane.data, at, s);
-	if edge_filters && angle == 0 && n < 32 {
-		// Mode 26 (vertical) or 10 (horizontal): gradient on the first
-		// column / row.
-		let max = (1i32 << bit_depth) - 1;
-		for k in 0..n {
-			let v = i32::from(main[1]) + ((i32::from(side[1 + k]) - i32::from(side[0])) >> 1);
-			let o = if vertical { at + k * s } else { at + k };
-			plane.data[o] = v.clamp(0, max) as u16;
+	px!(mut plane, d => {
+		super::simd::intra_angular(&ref_buf, base, n, angle, !vertical, &mut d[..], at, s);
+		if edge_filters && angle == 0 && n < 32 {
+			// Mode 26 (vertical) or 10 (horizontal): gradient on the first
+			// column / row.
+			let max = (1i32 << bit_depth) - 1;
+			for k in 0..n {
+				let v = i32::from(main[1]) + ((i32::from(side[1 + k]) - i32::from(side[0])) >> 1);
+				let o = if vertical { at + k * s } else { at + k };
+				d[o] = Pixel::px(v.clamp(0, max));
+			}
 		}
-	}
+	})
 }
 
 /// [`predict`] without SIMD (the reference for its kernels).
@@ -231,7 +234,20 @@ pub fn predict_scalar(
 	bit_depth: u32,
 ) {
 	let s = plane.stride;
-	let d = &mut plane.data;
+	px!(mut plane, d => predict_scalar_px(&mut d[..], s, at, n, mode, r, edge_filters, bit_depth))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn predict_scalar_px<P: Pixel>(
+	d: &mut [P],
+	s: usize,
+	at: usize,
+	n: usize,
+	mode: u32,
+	r: &Refs,
+	edge_filters: bool,
+	bit_depth: u32,
+) {
 	let max = (1i32 << bit_depth) - 1;
 	match mode {
 		MODE_PLANAR => {
@@ -246,7 +262,7 @@ pub fn predict_scalar(
 						+ (n - 1 - y) as i32 * i32::from(r.top[1 + x])
 						+ (y + 1) as i32 * bl
 						+ n as i32;
-					d[row + x] = (v >> shift) as u16;
+					d[row + x] = P::px(v >> shift);
 				}
 			}
 		}
@@ -257,15 +273,15 @@ pub fn predict_scalar(
 			}
 			let dc = sum >> (n.trailing_zeros() + 1);
 			for y in 0..n {
-				d[at + y * s..at + y * s + n].fill(dc as u16);
+				d[at + y * s..at + y * s + n].fill(P::px(dc));
 			}
 			if edge_filters && n < 32 {
-				d[at] = ((i32::from(r.left[1]) + 2 * dc + i32::from(r.top[1]) + 2) >> 2) as u16;
+				d[at] = P::px((i32::from(r.left[1]) + 2 * dc + i32::from(r.top[1]) + 2) >> 2);
 				for x in 1..n {
-					d[at + x] = ((i32::from(r.top[1 + x]) + 3 * dc + 2) >> 2) as u16;
+					d[at + x] = P::px((i32::from(r.top[1 + x]) + 3 * dc + 2) >> 2);
 				}
 				for y in 1..n {
-					d[at + y * s] = ((i32::from(r.left[1 + y]) + 3 * dc + 2) >> 2) as u16;
+					d[at + y * s] = P::px((i32::from(r.left[1 + y]) + 3 * dc + 2) >> 2);
 				}
 			}
 		}
@@ -307,7 +323,7 @@ pub fn predict_scalar(
 					};
 					// Transposed for horizontal modes.
 					let o = if vertical { at + y * s + x } else { at + x * s + y };
-					d[o] = v as u16;
+					d[o] = P::px(v);
 				}
 			}
 			if edge_filters && angle == 0 && n < 32 {
@@ -316,7 +332,7 @@ pub fn predict_scalar(
 				for k in 0..n {
 					let v = i32::from(main[1]) + ((i32::from(side[1 + k]) - i32::from(side[0])) >> 1);
 					let o = if vertical { at + k * s } else { at + k };
-					d[o] = v.clamp(0, max) as u16;
+					d[o] = P::px(v.clamp(0, max));
 				}
 			}
 		}

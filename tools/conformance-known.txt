@@ -1,0 +1,4 @@
+# Conformance streams where RMP's output differs from FFmpeg's (see tools/conformance.sh).
+# One "<suite>/<file>" per line. Seed it after the first full run with
+#   tools/conformance.sh all --update-known
+# and keep only entries that are FFmpeg's mistake or a known RMP gap.

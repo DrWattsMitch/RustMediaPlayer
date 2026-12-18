@@ -3,3 +3,7 @@
 test.sup 5 0xa204b8c0
 test.sup 40 0x595156fd
 dvb.ts 5 0x595156fd
+# vobsub.idx: the same chain with s=720x480 (track 0, then [0:s:1] for vobsub_fr)
+vobsub 40 0x4b32596d
+vobsub 88 0xa3e98bf6
+vobsub_fr 101 0x4b7e7c4b

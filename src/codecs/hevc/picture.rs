@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::codecs::threading::Progress;
+use crate::simd::I16x8;
 
 /// Padding around every plane so motion compensation can read outside the
 /// picture without bounds checks (edges are replicated into it).
@@ -17,9 +18,10 @@ pub const PAD_CHROMA: usize = 40;
 /// are padded like luma unless subsampled both ways (a 4:4:4 or 4:2:2
 /// chroma block is as tall, or as wide, as its luma block, and motion
 /// compensation needs the whole block plus its filter taps to fit in the
-/// padding).
+/// padding). 8-bit pictures store `u8` samples, deeper ones `u16`.
 pub fn picture_planes(sps: &super::ps::Sps, fill: u16) -> [Plane; 3] {
-	plane_geometry(sps).map(|(w, h, pad)| Plane::new(w, h, pad, fill))
+	let eight = sps.bit_depth == 8;
+	plane_geometry(sps).map(|(w, h, pad)| Plane::with_depth(w, h, pad, fill, eight))
 }
 
 /// Width, height and padding of each plane of a picture of `sps`.
@@ -47,10 +49,13 @@ pub fn pooled_planes(
 	fill: u16,
 ) -> ([Plane; 3], bool) {
 	let fresh = plane_geometry(sps);
+	let eight = sps.bit_depth == 8;
 	if let Some(pool) = pool {
 		let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
 		let k = pool.iter().position(|ps| {
-			ps.iter().zip(&fresh).all(|(p, &(w, h, pad))| p.width == w && p.height == h && p.pad == pad)
+			ps.iter()
+				.zip(&fresh)
+				.all(|(p, &(w, h, pad))| p.width == w && p.height == h && p.pad == pad && p.is8() == eight)
 		});
 		if let Some(k) = k {
 			return (pool.swap_remove(k), false);
@@ -59,10 +64,177 @@ pub fn pooled_planes(
 	(picture_planes(sps, fill), true)
 }
 
-/// One plane of samples (8-bit streams use the low 8 bits).
+/// The samples of a plane: one byte each for 8-bit pictures (half the
+/// memory traffic of `u16`, as FFmpeg stores them), `u16` otherwise.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Samples {
+	U8(Vec<u8>),
+	U16(Vec<u16>),
+}
+
+/// Borrowed samples of either width (see [`Pixel::view`]).
+pub enum PxRef<'a> {
+	U8(&'a [u8]),
+	U16(&'a [u16]),
+}
+
+/// Mutably borrowed samples of either width.
+pub enum PxMut<'a> {
+	U8(&'a mut [u8]),
+	U16(&'a mut [u16]),
+}
+
+/// A sample type of a plane: `u8` (8-bit pictures) or `u16`. Kernels are
+/// written once, generic over it, and monomorphised for both; see
+/// [`px!`](crate::codecs::hevc::px) for picking the instance from a plane.
+pub trait Pixel: Copy + Default + PartialEq + Eq + std::fmt::Debug + Send + Sync + 'static {
+	/// The sample as `i32`.
+	fn get(self) -> i32;
+	/// A sample from a value already within `0..=max` of the picture's bit
+	/// depth.
+	fn px(v: i32) -> Self;
+	/// The slice as its concrete type (resolved at compile time).
+	fn view(s: &[Self]) -> PxRef<'_>;
+	fn view_mut(s: &mut [Self]) -> PxMut<'_>;
+	/// The plane's samples as this type. Panics if the plane holds the other
+	/// width (callers dispatch on the plane, so it never does).
+	fn of(s: &Samples) -> &[Self];
+	fn of_mut(s: &mut Samples) -> &mut [Self];
+	/// The vector inside `s`, which is first emptied and switched to this
+	/// type if it holds the other one (for scratch buffers).
+	fn vec(s: &mut Samples) -> &mut Vec<Self>;
+	/// Loads `s[..8]` widened to `i16`.
+	fn load8(s: &[Self]) -> I16x8;
+	/// Stores 8 lanes (within `0..=max`) into `d[..8]`.
+	fn store8(v: I16x8, d: &mut [Self]);
+}
+
+impl Pixel for u8 {
+	fn vec(s: &mut Samples) -> &mut Vec<Self> {
+		if let Samples::U16(_) = s {
+			*s = Samples::U8(Vec::new());
+		}
+		match s {
+			Samples::U8(v) => v,
+			Samples::U16(_) => unreachable!(),
+		}
+	}
+	#[inline(always)]
+	fn get(self) -> i32 {
+		i32::from(self)
+	}
+	#[inline(always)]
+	fn px(v: i32) -> Self {
+		v as u8
+	}
+	#[inline(always)]
+	fn view(s: &[Self]) -> PxRef<'_> {
+		PxRef::U8(s)
+	}
+	#[inline(always)]
+	fn view_mut(s: &mut [Self]) -> PxMut<'_> {
+		PxMut::U8(s)
+	}
+	#[inline(always)]
+	fn of(s: &Samples) -> &[Self] {
+		match s {
+			Samples::U8(v) => v,
+			Samples::U16(_) => panic!("hevc: 16-bit plane read as 8-bit"),
+		}
+	}
+	#[inline(always)]
+	fn of_mut(s: &mut Samples) -> &mut [Self] {
+		match s {
+			Samples::U8(v) => v,
+			Samples::U16(_) => panic!("hevc: 16-bit plane written as 8-bit"),
+		}
+	}
+	#[inline(always)]
+	fn load8(s: &[Self]) -> I16x8 {
+		I16x8::load_u8(s)
+	}
+	#[inline(always)]
+	fn store8(v: I16x8, d: &mut [Self]) {
+		v.pack_u8(v).store8(d);
+	}
+}
+
+impl Pixel for u16 {
+	fn vec(s: &mut Samples) -> &mut Vec<Self> {
+		if let Samples::U8(_) = s {
+			*s = Samples::U16(Vec::new());
+		}
+		match s {
+			Samples::U16(v) => v,
+			Samples::U8(_) => unreachable!(),
+		}
+	}
+	#[inline(always)]
+	fn get(self) -> i32 {
+		i32::from(self)
+	}
+	#[inline(always)]
+	fn px(v: i32) -> Self {
+		v as u16
+	}
+	#[inline(always)]
+	fn view(s: &[Self]) -> PxRef<'_> {
+		PxRef::U16(s)
+	}
+	#[inline(always)]
+	fn view_mut(s: &mut [Self]) -> PxMut<'_> {
+		PxMut::U16(s)
+	}
+	#[inline(always)]
+	fn of(s: &Samples) -> &[Self] {
+		match s {
+			Samples::U16(v) => v,
+			Samples::U8(_) => panic!("hevc: 8-bit plane read as 16-bit"),
+		}
+	}
+	#[inline(always)]
+	fn of_mut(s: &mut Samples) -> &mut [Self] {
+		match s {
+			Samples::U16(v) => v,
+			Samples::U8(_) => panic!("hevc: 8-bit plane written as 16-bit"),
+		}
+	}
+	#[inline(always)]
+	fn load8(s: &[Self]) -> I16x8 {
+		I16x8::load_u16(s)
+	}
+	#[inline(always)]
+	fn store8(v: I16x8, d: &mut [Self]) {
+		v.store_u16(d);
+	}
+}
+
+/// Runs `$body` with `$d` bound to the samples of `$plane` (a [`Plane`])
+/// as `&Vec<u8>` or `&Vec<u16>`: the body is compiled once per sample
+/// type, and generic kernels called in it are instantiated for that type.
+/// `px!(mut plane, d => ...)` binds `&mut Vec<_>`.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! hevc_px {
+	(mut $plane:expr, $d:ident => $body:expr) => {
+		match &mut $plane.data {
+			$crate::codecs::hevc::picture::Samples::U8($d) => $body,
+			$crate::codecs::hevc::picture::Samples::U16($d) => $body,
+		}
+	};
+	($plane:expr, $d:ident => $body:expr) => {
+		match &$plane.data {
+			$crate::codecs::hevc::picture::Samples::U8($d) => $body,
+			$crate::codecs::hevc::picture::Samples::U16($d) => $body,
+		}
+	};
+}
+pub use crate::hevc_px as px;
+
+/// One plane of samples.
 #[derive(Clone)]
 pub struct Plane {
-	pub data: Vec<u16>,
+	pub data: Samples,
 	pub stride: usize,
 	pub width: usize,
 	pub height: usize,
@@ -70,9 +242,67 @@ pub struct Plane {
 }
 
 impl Plane {
+	/// A 16-bit plane.
+	#[cfg(test)]
 	pub fn new(width: usize, height: usize, pad: usize, fill: u16) -> Self {
+		Self::with_depth(width, height, pad, fill, false)
+	}
+
+	/// A plane of `u8` samples if `eight`, else `u16`.
+	pub fn with_depth(width: usize, height: usize, pad: usize, fill: u16, eight: bool) -> Self {
 		let stride = width + 2 * pad;
-		Self { data: vec![fill; stride * (height + 2 * pad)], stride, width, height, pad }
+		let n = stride * (height + 2 * pad);
+		let data = if eight { Samples::U8(vec![fill as u8; n]) } else { Samples::U16(vec![fill; n]) };
+		Self { data, stride, width, height, pad }
+	}
+
+	/// Whether the samples are `u8`.
+	#[inline]
+	pub fn is8(&self) -> bool {
+		matches!(self.data, Samples::U8(_))
+	}
+
+	/// The samples as `P` (which must match the plane, see [`Pixel::of`]).
+	#[inline(always)]
+	pub fn px<P: Pixel>(&self) -> &[P] {
+		P::of(&self.data)
+	}
+
+	#[inline(always)]
+	pub fn px_mut<P: Pixel>(&mut self) -> &mut [P] {
+		P::of_mut(&mut self.data)
+	}
+
+	/// Number of samples (padding included).
+	#[cfg(test)]
+	pub fn len(&self) -> usize {
+		px!(self, d => d.len())
+	}
+
+	/// Sample `i` as `u16`.
+	#[cfg(test)]
+	pub fn at(&self, i: usize) -> u16 {
+		px!(self, d => Pixel::get(d[i]) as u16)
+	}
+
+	/// Sets sample `i` (`v` within the bit depth).
+	#[inline]
+	pub fn set(&mut self, i: usize, v: u16) {
+		px!(mut self, d => d[i] = Pixel::px(i32::from(v)))
+	}
+
+	/// Fills samples `r` with `v`.
+	pub fn fill(&mut self, r: std::ops::Range<usize>, v: u16) {
+		px!(mut self, d => d[r].fill(Pixel::px(i32::from(v))))
+	}
+
+	/// Copies samples `r` from `src`, a plane of the same sample type.
+	pub fn copy_from(&mut self, src: &Plane, r: std::ops::Range<usize>) {
+		match (&mut self.data, &src.data) {
+			(Samples::U8(d), Samples::U8(s)) => d[r.clone()].copy_from_slice(&s[r]),
+			(Samples::U16(d), Samples::U16(s)) => d[r.clone()].copy_from_slice(&s[r]),
+			_ => panic!("hevc: copy between planes of different sample sizes"),
+		}
 	}
 
 	/// Index of sample (x, y) (may be negative within the padding).
@@ -83,7 +313,7 @@ impl Plane {
 
 	#[cfg(test)]
 	pub fn get(&self, x: usize, y: usize) -> u16 {
-		self.data[(y + self.pad) * self.stride + x + self.pad]
+		self.at((y + self.pad) * self.stride + x + self.pad)
 	}
 
 	/// Whether the plane has no samples (the chroma planes of a monochrome
@@ -99,14 +329,16 @@ impl Plane {
 		if self.is_empty() {
 			return;
 		}
-		let (w, p, s) = (self.width, self.pad, self.stride);
-		for y in y0..y1.min(self.height) {
-			let row = (y + p) * s;
-			let left = self.data[row + p];
-			let right = self.data[row + p + w - 1];
-			self.data[row..row + p].fill(left);
-			self.data[row + p + w..row + s].fill(right);
-		}
+		let (w, p, s, h) = (self.width, self.pad, self.stride, self.height);
+		px!(mut self, d => {
+			for y in y0..y1.min(h) {
+				let row = (y + p) * s;
+				let left = d[row + p];
+				let right = d[row + p + w - 1];
+				d[row..row + p].fill(left);
+				d[row + p + w..row + s].fill(right);
+			}
+		})
 	}
 
 	/// Replicates the (already extended) first row into the top padding.
@@ -116,9 +348,11 @@ impl Plane {
 		}
 		let (p, s) = (self.pad, self.stride);
 		let first = p * s;
-		for y in 0..p {
-			self.data.copy_within(first..first + s, y * s);
-		}
+		px!(mut self, d => {
+			for y in 0..p {
+				d.copy_within(first..first + s, y * s);
+			}
+		})
 	}
 
 	/// Replicates the (already extended) last row into the bottom padding.
@@ -129,9 +363,11 @@ impl Plane {
 		}
 		let (h, p, s) = (self.height, self.pad, self.stride);
 		let last = (p + h - 1) * s;
-		for y in 0..p {
-			self.data.copy_within(last..last + s, (p + h + y) * s);
-		}
+		px!(mut self, d => {
+			for y in 0..p {
+				d.copy_within(last..last + s, (p + h + y) * s);
+			}
+		})
 	}
 
 	/// Index range of rows `y0..y1` (whole stride rows; `y0` may be
@@ -147,20 +383,9 @@ impl Plane {
 		if self.is_empty() {
 			return;
 		}
-		let (w, h, p, s) = (self.width, self.height, self.pad, self.stride);
-		for y in 0..h {
-			let row = (y + p) * s;
-			let left = self.data[row + p];
-			let right = self.data[row + p + w - 1];
-			self.data[row..row + p].fill(left);
-			self.data[row + p + w..row + s].fill(right);
-		}
-		let first = p * s;
-		let last = (p + h - 1) * s;
-		for y in 0..p {
-			self.data.copy_within(first..first + s, y * s);
-			self.data.copy_within(last..last + s, (p + h + y) * s);
-		}
+		self.extend_rows(0, self.height);
+		self.extend_top();
+		self.extend_bottom();
 	}
 }
 
@@ -431,6 +656,6 @@ mod tests {
 		p.extend_top();
 		p.extend_bottom();
 		p.extend_edges();
-		assert!(p.data.is_empty());
+		assert_eq!(p.len(), 0);
 	}
 }

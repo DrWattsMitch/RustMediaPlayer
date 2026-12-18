@@ -26,7 +26,7 @@ pub const LAME_TAG_KEY: &str = "lame_tag";
 /// Container-neutral gapless keys (shared with the MP4 demuxer/muxer).
 pub use crate::container::mp4::demuxer::{ENCODER_DELAY_KEY, ENCODER_PADDING_KEY};
 /// Delay of the MPEG audio decoder's filterbank, in samples (528 + 1).
-const DECODER_DELAY: u32 = 529;
+pub const DECODER_DELAY: u32 = 529;
 
 /// How far to search for the first frame after the tags.
 const MAX_INITIAL_SYNC_SEARCH: u64 = 1024 * 1024;

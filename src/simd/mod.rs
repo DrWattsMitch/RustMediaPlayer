@@ -4,17 +4,18 @@
 //! (`lib.rs` denies `unsafe_code` everywhere else and allows it here). Its
 //! job is to expose a handful of small vector types whose every method is a
 //! safe function, so the kernels in the codecs are written once, in safe
-//! Rust, and compile to SSE2 on x86_64, NEON on aarch64, and plain array
+//! Rust, and compile to SSE2 on x86_64, NEON on aarch64, `simd128` on
+//! wasm32 (when built with `-C target-feature=+simd128`), and plain array
 //! loops anywhere else.
 //!
 //! # Types
 //!
-//! | type      | lanes      | x86_64 (SSE2) | aarch64 (NEON) | other        |
-//! |-----------|------------|---------------|----------------|--------------|
-//! | [`U8x16`] | 16 x `u8`  | `__m128i`     | `uint8x16_t`   | `[u8; 16]`   |
-//! | [`I16x8`] | 8 x `i16`  | `__m128i`     | `int16x8_t`    | `[i16; 8]`   |
-//! | [`I32x4`] | 4 x `i32`  | `__m128i`     | `int32x4_t`    | `[i32; 4]`   |
-//! | [`F32x4`] | 4 x `f32`  | `__m128`      | `float32x4_t`  | `[f32; 4]`   |
+//! | type      | lanes      | x86_64 (SSE2) | aarch64 (NEON) | wasm32 (simd128) | other        |
+//! |-----------|------------|---------------|----------------|------------------|--------------|
+//! | [`U8x16`] | 16 x `u8`  | `__m128i`     | `uint8x16_t`   | `v128`           | `[u8; 16]`   |
+//! | [`I16x8`] | 8 x `i16`  | `__m128i`     | `int16x8_t`    | `v128`           | `[i16; 8]`   |
+//! | [`I32x4`] | 4 x `i32`  | `__m128i`     | `int32x4_t`    | `v128`           | `[i32; 4]`   |
+//! | [`F32x4`] | 4 x `f32`  | `__m128`      | `float32x4_t`  | `v128`           | `[f32; 4]`   |
 //!
 //! Integer arithmetic wraps (like `wrapping_add`) unless the method says it
 //! saturates, and float arithmetic is plain IEEE-754 per lane with no fused
@@ -68,19 +69,26 @@ mod neon;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
 pub use neon::{F32x4, I16x8, I32x4, U8x16};
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub use wasm::{F32x4, I16x8, I32x4, U8x16};
+
 /// Plain-array backend: the implementation on other targets, and the
 /// reference model the native backends are tested against.
 #[cfg(any(
 	test,
 	not(any(
 		all(target_arch = "x86_64", target_feature = "sse2"),
-		all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+		all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+		all(target_arch = "wasm32", target_feature = "simd128")
 	))
 ))]
 pub mod scalar;
 #[cfg(not(any(
 	all(target_arch = "x86_64", target_feature = "sse2"),
-	all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+	all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+	all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 pub use scalar::{F32x4, I16x8, I32x4, U8x16};
 
@@ -93,7 +101,7 @@ mod tests;
 pub enum Level {
 	/// The original scalar code.
 	Scalar = 1,
-	/// 128-bit vectors: SSE2 on x86_64, NEON on aarch64.
+	/// 128-bit vectors: SSE2 on x86_64, NEON on aarch64, simd128 on wasm32.
 	Simd128 = 2,
 	/// 128-bit kernels recompiled with AVX2 (x86_64 only, detected at run
 	/// time).
@@ -146,13 +154,17 @@ pub fn detected() -> Level {
 	{
 		if std::arch::is_x86_feature_detected!("avx2") { Level::Avx2 } else { Level::Simd128 }
 	}
-	#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+	#[cfg(any(
+		all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+		all(target_arch = "wasm32", target_feature = "simd128")
+	))]
 	{
 		Level::Simd128
 	}
 	#[cfg(not(any(
 		all(target_arch = "x86_64", target_feature = "sse2"),
-		all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+		all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+		all(target_arch = "wasm32", target_feature = "simd128")
 	)))]
 	{
 		Level::Scalar
@@ -264,6 +276,31 @@ pub fn transpose4x4(r: [I32x4; 4]) -> [I32x4; 4] {
 macro_rules! multiversion {
 	(
 		$(#[$meta:meta])*
+		$vis:vis fn $name:ident<$g:ident: $bound:path>($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block
+	) => {
+		$(#[$meta])*
+		#[inline]
+		#[allow(unsafe_code)]
+		$vis fn $name<$g: $bound>($($arg: $ty),*) $(-> $ret)? {
+			#[inline(always)]
+			fn body<$g: $bound>($($arg: $ty),*) $(-> $ret)? $body
+
+			#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+			{
+				#[target_feature(enable = "avx2")]
+				fn avx2<$g: $bound>($($arg: $ty),*) $(-> $ret)? {
+					body::<$g>($($arg),*)
+				}
+				if $crate::simd::level() == $crate::simd::Level::Avx2 {
+					// SAFETY: as in the non-generic arm below.
+					return unsafe { avx2::<$g>($($arg),*) };
+				}
+			}
+			body::<$g>($($arg),*)
+		}
+	};
+	(
+		$(#[$meta:meta])*
 		$vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block
 	) => {
 		$(#[$meta])*
@@ -300,6 +337,21 @@ macro_rules! multiversion {
 /// plain identifiers. x86_64 only.
 #[macro_export]
 macro_rules! avx2_kernel {
+	(
+		$(#[$meta:meta])*
+		$vis:vis fn $name:ident<$g:ident: $bound:path>($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block
+	) => {
+		$(#[$meta])*
+		#[inline]
+		#[allow(unsafe_code, clippy::too_many_arguments)]
+		$vis fn $name<$g: $bound>(_token: $crate::simd::Avx2, $($arg: $ty),*) $(-> $ret)? {
+			#[target_feature(enable = "avx2")]
+			fn body<$g: $bound>($($arg: $ty),*) $(-> $ret)? $body
+			// SAFETY: an `Avx2` token exists only once `level()` reported
+			// AVX2, i.e. after `is_x86_feature_detected!("avx2")`.
+			unsafe { body::<$g>($($arg),*) }
+		}
+	};
 	(
 		$(#[$meta:meta])*
 		$vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block

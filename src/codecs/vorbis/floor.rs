@@ -393,7 +393,7 @@ impl Floor1 {
 }
 
 /// §9.2.6 `render_point`.
-fn render_point(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
+pub(super) fn render_point(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
 	let dy = y1 - y0;
 	let adx = x1 - x0;
 	let off = dy.abs() * (x - x0) / adx;

@@ -13,8 +13,12 @@ name = "rmp"
 path = "src/main.rs"
 
 [features]
-default = ["av1"]
+default = ["av1", "http", "threads"]
 av1 = ["rmp/av1"]
+# http(s):// inputs (reqwest).
+http = ["rmp/http"]
+# Frame, slice and pipeline threads.
+threads = ["rmp/threads"]
 
 [dependencies]
 rmp = { path = "../..", default-features = false }

@@ -295,3 +295,68 @@ fn busy_content_stays_exact() {
 		}
 	}
 }
+
+/// Several slices per picture: every profile decodes bit for bit, the
+/// stream is the same with one worker as with four, and the slice NAL
+/// units start where they should.
+#[test]
+fn slices_decode_exactly_and_ignore_thread_count() {
+	let (w, h) = (96, 80); // 5 macroblock rows
+	for base in profiles() {
+		let settings = Settings { slices: 3, ..base };
+		let encode = |workers: usize| {
+			let mut enc = H264EncoderState::with_settings(
+				w as u32,
+				h as u32,
+				30.0,
+				RateMode::Qp(26),
+				12,
+				settings,
+			)
+			.expect("state");
+			enc.workers = workers;
+			let mut out = Vec::new();
+			for t in 0..8 {
+				out.extend(enc.push_picture(&picture(w, h, t), None).expect("encodes"));
+			}
+			out.extend(enc.flush());
+			out.into_iter().map(|p| p.data).collect::<Vec<_>>()
+		};
+		let one = encode(1);
+		assert_eq!(one, encode(4), "{:?}: output depends on the worker count", base.profile);
+		// Three slice NAL units per access unit, rows 0, 1-2 and 3-4
+		// (first_mb_in_slice 0, 6, 18).
+		for au in &one {
+			let mut nals = Vec::new();
+			let mut at = 0;
+			while at + 4 <= au.len() {
+				let len = u32::from_be_bytes([au[at], au[at + 1], au[at + 2], au[at + 3]]) as usize;
+				nals.push(&au[at + 4..at + 4 + len]);
+				at += 4 + len;
+			}
+			assert_eq!(nals.len(), 3);
+			let firsts: Vec<u32> = nals
+				.iter()
+				.map(|n| {
+					crate::codecs::bitstream::BitReader::new(&n[1..]).ue()
+				})
+				.collect();
+			assert_eq!(firsts, [0, 6, 18]);
+		}
+		// Bit-exact against the decoder, and close to one slice in quality.
+		let sliced = run(w, h, 8, RateMode::Qp(26), 12, settings);
+		let single = run(w, h, 8, RateMode::Qp(26), 12, Settings { slices: 1, ..base });
+		assert!(sliced.worst_psnr > single.worst_psnr - 1.0);
+	}
+}
+
+#[test]
+fn auto_slices_follow_picture_height() {
+	assert_eq!(auto_slices(4), 1);
+	assert_eq!(auto_slices(15), 1);
+	assert_eq!(auto_slices(16), 2);
+	assert_eq!(auto_slices(30), 3); // 480p
+	assert_eq!(auto_slices(45), 5); // 720p
+	assert_eq!(auto_slices(68), 8); // 1080p
+	assert_eq!(auto_slices(135), 8); // 2160p
+}

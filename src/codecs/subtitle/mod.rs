@@ -2,8 +2,8 @@
 //! (`mov_text`) packets become [`SubtitleFrame`] cues with their timing,
 //! their original markup and a plain-text rendering. Drawing them is left
 //! to the player; [`ass::AssScript`] parses the styles an ASS renderer
-//! needs from the stream's extradata. Graphical: Blu-ray PGS ([`pgs`]) and
-//! DVB ([`dvb`]) subtitles become paletted bitmaps.
+//! needs from the stream's extradata. Graphical: Blu-ray PGS ([`pgs`]),
+//! DVB ([`dvb`]) and DVD/VobSub ([`dvd`]) subtitles become paletted bitmaps.
 //!
 //! FFmpeg: `libavcodec/srtdec.c`, `webvttdec.c`, `assdec.c`, `movtextdec.c`
 //! (which all convert to ASS; RMP keeps each format's own markup instead).
@@ -11,6 +11,7 @@
 pub mod ass;
 mod bitmap;
 pub mod dvb;
+pub mod dvd;
 pub mod markup;
 pub mod pgs;
 
@@ -206,9 +207,11 @@ pub enum BitmapCodec {
 	Pgs,
 	/// DVB subtitles (`dvb_subtitle`).
 	Dvb,
+	/// DVD subpictures, VobSub (`dvd_subtitle`).
+	Dvd,
 }
 
-/// [`Decoder`] for PGS and DVB subtitles: packets in, [`SubtitleFrame`]s
+/// [`Decoder`] for PGS, DVB and DVD subtitles: packets in, [`SubtitleFrame`]s
 /// with [`SubtitleFormat::Bitmap`] out (one per display set).
 #[derive(Debug, Clone)]
 pub struct BitmapSubtitleDecoder {
@@ -220,6 +223,7 @@ impl BitmapSubtitleDecoder {
 		let codec = match id {
 			"hdmv_pgs_subtitle" | "pgssub" => BitmapCodec::Pgs,
 			"dvb_subtitle" | "dvbsub" => BitmapCodec::Dvb,
+			"dvd_subtitle" | "dvdsub" => BitmapCodec::Dvd,
 			_ => return None,
 		};
 		Some(Self { codec })
@@ -229,6 +233,7 @@ impl BitmapSubtitleDecoder {
 		match self.codec {
 			BitmapCodec::Pgs => crate::core::CodecPrivate::Pgs(Box::default()),
 			BitmapCodec::Dvb => crate::core::CodecPrivate::Dvb(Box::default()),
+			BitmapCodec::Dvd => crate::core::CodecPrivate::DvdSub(Box::default()),
 		}
 	}
 }
@@ -253,7 +258,9 @@ impl Decoder for BitmapSubtitleDecoder {
 		use crate::core::CodecPrivate;
 		let matches = matches!(
 			(&st.private, self.codec),
-			(CodecPrivate::Pgs(_), BitmapCodec::Pgs) | (CodecPrivate::Dvb(_), BitmapCodec::Dvb)
+			(CodecPrivate::Pgs(_), BitmapCodec::Pgs)
+				| (CodecPrivate::Dvb(_), BitmapCodec::Dvb)
+				| (CodecPrivate::DvdSub(_), BitmapCodec::Dvd)
 		);
 		if !matches {
 			st.private = self.private();
@@ -261,6 +268,7 @@ impl Decoder for BitmapSubtitleDecoder {
 		let mut frames = match &mut st.private {
 			CodecPrivate::Pgs(dec) => dec.decode(&packet.data, packet.pts),
 			CodecPrivate::Dvb(dec) => dec.decode(&packet.data, packet.pts),
+			CodecPrivate::DvdSub(dec) => dec.decode(&packet.data, packet.pts, &st.codec_state.extradata),
 			_ => Vec::new(),
 		};
 		// A DVB page time-out is in seconds; give it the packet's time base.

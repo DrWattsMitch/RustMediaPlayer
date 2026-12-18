@@ -36,6 +36,9 @@ pub struct Track {
 	/// Bytes removed from the front of every frame by "header stripping"
 	/// content compression (`ContentCompAlgo` 3), restored on read.
 	pub strip_prefix: Vec<u8>,
+	/// Frames are zlib-compressed (`ContentCompAlgo` 0), as mkvmerge
+	/// writes VobSub and some text subtitles.
+	pub zlib: bool,
 }
 
 /// Why a track can't be demuxed. The track is skipped; the file stays playable.
@@ -43,7 +46,7 @@ pub struct Track {
 pub enum Skip {
 	/// Not audio, video or subtitles (buttons, logos, complex tracks).
 	Kind,
-	/// Encrypted, or compressed with zlib/bzlib/lzo.
+	/// Encrypted, or compressed with bzlib/lzo.
 	Encoding,
 	Invalid,
 }
@@ -75,6 +78,7 @@ pub fn codec_name(codec_id: &str, bit_depth: u64) -> String {
 		"A_EAC3" => "eac3",
 		"A_DTS" => "dts",
 		"A_TRUEHD" => "truehd",
+		"A_MLP" => "mlp",
 		"A_PCM/INT/LIT" => match bit_depth {
 			8 => "pcm_u8",
 			24 => "pcm_s24le",
@@ -154,11 +158,22 @@ pub fn synthesize_aac_config(codec_id: &str, rate: u32, channels: u8, output_rat
 	out
 }
 
-/// Header-stripping prefix of a track, or `Err` when the track uses an
-/// encoding RMP can't undo.
-fn content_encoding(entry: &[u8]) -> Result<Vec<u8>, Skip> {
-	let Some(encodings) = ebml::find(entry, id::CONTENT_ENCODINGS) else { return Ok(Vec::new()) };
-	let mut prefix = Vec::new();
+/// How a track's frames and `CodecPrivate` are stored.
+#[derive(Default)]
+struct Encoding {
+	/// Header-stripping prefix of every frame.
+	strip_prefix: Vec<u8>,
+	/// Frames are zlib streams.
+	zlib: bool,
+	/// `CodecPrivate` is a zlib stream.
+	private_zlib: bool,
+}
+
+/// The content encodings of a track, or `Err` when it uses one RMP can't
+/// undo (encryption, bzlib, LZO).
+fn content_encoding(entry: &[u8]) -> Result<Encoding, Skip> {
+	let mut out = Encoding::default();
+	let Some(encodings) = ebml::find(entry, id::CONTENT_ENCODINGS) else { return Ok(out) };
 	for (eid, encoding) in Children::new(encodings) {
 		if eid != id::CONTENT_ENCODING {
 			continue;
@@ -168,15 +183,26 @@ fn content_encoding(entry: &[u8]) -> Result<Vec<u8>, Skip> {
 			return Err(Skip::Encoding); // encryption
 		}
 		let Some(compression) = ebml::find(encoding, id::CONTENT_COMPRESSION) else { continue };
-		let algo = ebml::child_uint(compression, id::CONTENT_COMP_ALGO, 0);
-		if algo != 3 {
-			return Err(Skip::Encoding);
-		}
-		if scope & 1 != 0 {
-			prefix = ebml::find(compression, id::CONTENT_COMP_SETTINGS).unwrap_or(&[]).to_vec();
+		match ebml::child_uint(compression, id::CONTENT_COMP_ALGO, 0) {
+			0 => {
+				out.zlib |= scope & 1 != 0;
+				out.private_zlib |= scope & 2 != 0;
+			}
+			3 if scope & 1 != 0 => {
+				out.strip_prefix =
+					ebml::find(compression, id::CONTENT_COMP_SETTINGS).unwrap_or(&[]).to_vec();
+			}
+			3 => {}
+			_ => return Err(Skip::Encoding),
 		}
 	}
-	Ok(prefix)
+	Ok(out)
+}
+
+/// Inflates a zlib-compressed frame or `CodecPrivate` (FFmpeg's
+/// `matroska_decode_buffer`); `None` when it is damaged or too large.
+pub fn inflate(data: &[u8]) -> Option<Vec<u8>> {
+	crate::codecs::image::inflate::zlib(data, MAX_CODEC_PRIVATE).ok()
 }
 
 /// Parses one `TrackEntry`. `index` becomes the stream ID.
@@ -191,12 +217,19 @@ pub fn parse_entry(entry: &[u8], index: usize, time_base: TimeBase) -> Result<Tr
 		TYPE_SUBTITLE => StreamKind::Subtitle,
 		_ => return Err(Skip::Kind),
 	};
-	let strip_prefix = content_encoding(entry)?;
+	let encoding = content_encoding(entry)?;
 	let codec_id = ebml::child_string(entry, id::CODEC_ID).unwrap_or_default();
 	let private = ebml::find(entry, id::CODEC_PRIVATE).unwrap_or(&[]);
 	if private.len() > MAX_CODEC_PRIVATE {
 		return Err(Skip::Invalid);
 	}
+	let inflated;
+	let private = if encoding.private_zlib && !private.is_empty() {
+		inflated = inflate(private).ok_or(Skip::Invalid)?;
+		&inflated[..]
+	} else {
+		private
+	};
 
 	let mut parameters = Parameters {
 		codec: CodecId::new(""),
@@ -341,7 +374,8 @@ pub fn parse_entry(entry: &[u8], index: usize, time_base: TimeBase) -> Result<Tr
 		uid,
 		stream,
 		default_duration_ns: ebml::child_uint(entry, id::DEFAULT_DURATION, 0),
-		strip_prefix,
+		strip_prefix: encoding.strip_prefix,
+		zlib: encoding.zlib,
 	})
 }
 
@@ -475,6 +509,7 @@ fn mux_codec_id(codec: &str) -> Option<(&'static str, Option<u8>)> {
 		"eac3" => ("A_EAC3", None),
 		"dts" => ("A_DTS", None),
 		"truehd" => ("A_TRUEHD", None),
+		"mlp" => ("A_MLP", None),
 		"pcm_u8" => ("A_PCM/INT/LIT", Some(8)),
 		"pcm_s16le" => ("A_PCM/INT/LIT", Some(16)),
 		"pcm_s24le" => ("A_PCM/INT/LIT", Some(24)),
