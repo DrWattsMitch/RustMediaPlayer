@@ -72,13 +72,16 @@ pub enum Samples {
 	U16(Vec<u16>),
 }
 
-/// Borrowed samples of either width (see [`Pixel::view`]).
+/// Borrowed samples of either width (see [`Pixel::view`]); only the AVX2
+/// kernels (`simd256.rs`) dispatch on it.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub enum PxRef<'a> {
 	U8(&'a [u8]),
 	U16(&'a [u16]),
 }
 
 /// Mutably borrowed samples of either width.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub enum PxMut<'a> {
 	U8(&'a mut [u8]),
 	U16(&'a mut [u16]),
@@ -94,7 +97,9 @@ pub trait Pixel: Copy + Default + PartialEq + Eq + std::fmt::Debug + Send + Sync
 	/// depth.
 	fn px(v: i32) -> Self;
 	/// The slice as its concrete type (resolved at compile time).
+	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 	fn view(s: &[Self]) -> PxRef<'_>;
+	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 	fn view_mut(s: &mut [Self]) -> PxMut<'_>;
 	/// The plane's samples as this type. Panics if the plane holds the other
 	/// width (callers dispatch on the plane, so it never does).
@@ -127,10 +132,12 @@ impl Pixel for u8 {
 	fn px(v: i32) -> Self {
 		v as u8
 	}
+	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 	#[inline(always)]
 	fn view(s: &[Self]) -> PxRef<'_> {
 		PxRef::U8(s)
 	}
+	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 	#[inline(always)]
 	fn view_mut(s: &mut [Self]) -> PxMut<'_> {
 		PxMut::U8(s)
@@ -177,10 +184,12 @@ impl Pixel for u16 {
 	fn px(v: i32) -> Self {
 		v as u16
 	}
+	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 	#[inline(always)]
 	fn view(s: &[Self]) -> PxRef<'_> {
 		PxRef::U16(s)
 	}
+	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 	#[inline(always)]
 	fn view_mut(s: &mut [Self]) -> PxMut<'_> {
 		PxMut::U16(s)
